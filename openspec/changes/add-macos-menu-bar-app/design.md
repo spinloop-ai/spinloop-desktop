@@ -1,0 +1,64 @@
+# Design
+
+## Context
+
+The desktop repository contains OpenSpec scaffolding, a vendored daemon contract snapshot, and the new Swift app. The app targets the settled multi-engine daemon API: `GET /v1/engines` lists instances, `GET /v1/engines/{instanceId}` returns one instance's status, and `/metrics` and `/logs` are instance-scoped. `POST /v1/start` requires a complete deploy-config body and returns an instance ID; `POST /v1/stop` requires exactly one non-empty `instanceId` or `{ "all": true }`. The retired singular status, metrics, logs, and global deploy-config routes are not used or emulated.
+
+The main repository's `internal/config/config.go` stores aliases in `config.json` and resolves the configuration directory in this order: `SPINLOOP_CONFIG_DIR`, `$XDG_CONFIG_HOME/spinloop`, then `~/.config/spinloop`. GUI and launchd processes cannot be assumed to inherit the shell's `PATH` or these variables.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- Keep discovery, configuration/alias loading, daemon communication, presentation, and stop policy independently testable.
+- Use the vendored `macos/Contracts/openapi.yaml` as the contract source for app contract tests and CI, making contract drift visible without an external repository path.
+- Support status and metrics in a GUI even when launchd provides a minimal environment.
+- Enable safe start and stop controls, with explicit instance identity and confirmation for whole-node stops.
+- Document building, installing, configuring, and running the app.
+
+**Non-Goals:**
+
+- No daemon API implementation, cutover, or compatibility layer for the old singular API in this desktop repository.
+- No cloud/fleet features, shell-profile sourcing, or persistence of daemon credentials or engine secrets in the app configuration.
+
+## Decisions
+
+### SwiftPM application with AppKit presentation
+
+Add `macos/Package.swift` with separate core, AppKit application, executable, and test targets. Use AppKit `NSStatusItem` and menus for the menu-bar extra, with a reproducible bundle-packaging step that supplies `Info.plist` (`LSUIElement=true`) and compiled resources. This avoids imposing a newer SwiftUI `MenuBarExtra` deployment requirement and fits the repository's SwiftPM CI hook. An Xcode-only application was rejected because it would bypass that hook; a SwiftUI-only application was rejected because it adds an unnecessary OS-version constraint.
+
+### Vendored OpenAPI-checked daemon client
+
+Use a small `URLSession` client with Codable models for the multi-engine instance list, instance status, metrics, start, and error payloads. Add a contract test that reads `macos/Contracts/openapi.yaml` and verifies the routes and schemas used by the client; the YAML remains the source of truth and is not read from the main repository. Poll instance status and metrics with cancellation, configurable daemon address, and explicit connection/authentication/error states. Optional fields remain `nil` in the model and are rendered as unavailable, while failed refreshes mark previous data stale.
+
+A generated client was considered, but a generator adds another pinned tool and CI input; the contract test provides the required drift protection with a smaller runtime footprint.
+
+### Explicit discovery and CLI-based alias resolution
+
+A discovery service uses an explicit app setting first, then known absolute Spinloop CLI locations, with `PATH` only as a fallback. It invokes the CLI directly rather than sourcing a shell profile. Configuration discovery mirrors `internal/config/config.go`; an explicit app configuration-directory setting overrides the environment for the app and is passed to the CLI as `SPINLOOP_CONFIG_DIR`. The app reads the aliases map read-only, sorts alias names for stable menus, and delegates Spinloop selection parsing to the discovered CLI instead of duplicating its grammar.
+
+Alias start actions invoke the discovered CLI for the selected alias and never stop or replace another engine implicitly. Daemon start requests, where used, carry a complete deploy config and never rely on the retired stored-config fallback.
+
+### Presentation and refresh lifecycle
+
+The menu shows connection/state, instance identity, uptime, and available engine/host statistics, followed by alias-based controls and settings/error actions. Refresh tasks are cancelled when the selection or daemon changes, and errors are visible in the menu rather than silently leaving apparently current data. Missing optional values are rendered as “Unavailable”; stale values are labelled and never presented as a fresh reading.
+
+### Fail-closed stop policy
+
+A stop policy sits in front of the daemon client. It requires exactly one of a non-empty `instanceId` or an explicitly confirmed `all:true`; missing, blank, or ambiguous requests send nothing. Instance stop controls are enabled whenever the vendored multi-engine contract provides instance identity. Stop-all is a separate destructive action and requires an explicit confirmation before the client is called; it is never the default action. The confirmation capability is not serialized into the daemon request, and a decoded `all:true` value is rejected unless the policy created it after confirmation. There is no fallback to the retired singular `/v1/stop` behaviour.
+
+## Risks / Trade-offs
+
+- **Vendored contract drifts from the daemon** → contract tests and CI read the checked-in YAML and fail with an actionable route/schema error; update the snapshot deliberately with the daemon contract.
+- **Minimal launchd environment** → use explicit settings and absolute CLI/config discovery, and test with empty inherited environment variables.
+- **Optional or stale statistics** → distinguish missing, failed, and stale values instead of converting absence to zero.
+- **Credential exposure** → use the daemon's environment-based token mechanism or a secure app setting/Keychain, and never write tokens to logs or `config.json`.
+- **Alias start lifecycle** → launch only the explicitly selected alias through the discovered CLI, retain the child process for the app lifetime, and never infer a stop-all action from app termination or alias selection.
+
+## Migration Plan
+
+This is an additive application with no existing app data migration. Implement and test the Swift package on macOS, inspect the built bundle and template assets, and run the contract and unit tests before enabling the CI Swift job. Rollback is removal of the new `macos/` package and any associated CI changes; no daemon or Spinloop configuration migration is required.
+
+## Open Questions
+
+- None for the app's target contract. The vendored multi-engine routes and stop schema are the settled input; any later daemon contract change must be vendored and tested deliberately rather than hidden behind a compatibility layer.

@@ -1,0 +1,801 @@
+openapi: 3.1.0
+
+# The daemon's HTTP control API — what `spinloop daemon` always exposes, and what
+# `spinloop serve --api` exposes alongside a foreground engine.
+#
+# This file is checked against the implementation by
+# internal/daemon/openapi_test.go: the routes here must match the ones the
+# handler registers, and each schema's properties must match the JSON tags of
+# the Go struct it describes. The test compares names, not types — where the two
+# could still disagree, the Go code is the source of truth.
+#
+# Prose on the behaviour a schema cannot express lives in docs/http-api.md.
+
+info:
+  title: spinloop daemon control API
+  summary: Supervise and observe a local inference engine.
+  description: |
+    The control API drives multiple supervised inference engine instances:
+    list them, start one from an explicit config, stop one or all explicitly,
+    and read each instance's status, metrics, and logs.
+
+     It listens on `:4242` by default (`--api-addr` overrides; on the daemon,
+     `--loopback` binds `127.0.0.1:4242`). A non-loopback
+     listen with no bearer token configured refuses to start, since the API can
+     start and stop processes; a loopback listen may go tokenless.
+
+    Under `spinloop daemon` nothing runs until a start request asks, and stopping
+    the engine never ends the daemon — the API keeps answering. Under
+    `spinloop serve --api` the engine is foreground-managed, so start always
+    fails as already-running and stopping the engine ends serve itself.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  version: "1"
+
+servers:
+  - url: http://127.0.0.1:4242
+    description: The daemon's default loopback address.
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: engine
+    description: Driving and observing the supervised engine.
+  - name: config
+    description: What the engine serves.
+
+paths:
+  /v1/engines:
+    get:
+      tags: [engine]
+      operationId: listEngines
+      summary: List every daemon engine instance.
+      responses:
+        "200":
+          description: Instance statuses in deterministic instanceId order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EngineListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/engines/{instanceId}:
+    get:
+      tags: [engine]
+      operationId: getEngineStatus
+      summary: Report one engine instance's state.
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The selected instance's current state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: The instance ID is unknown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/engines/{instanceId}/metrics:
+    get:
+      tags: [engine]
+      operationId: getEngineMetrics
+      summary: Return metrics for one engine instance.
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The selected instance's collected stats.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Stats"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: The instance ID is unknown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/engines/{instanceId}/logs:
+    get:
+      tags: [engine]
+      operationId: getEngineLogs
+      summary: Return a bounded slice of one instance's captured output.
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: The requested log slice and resume cursor.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LogsResponse"
+        "400":
+          description: A query parameter was invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: The instance ID is unknown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/start:
+    post:
+      tags: [engine]
+      operationId: startEngine
+      summary: Validate a deploy config and start a new engine instance.
+      description: |
+        The body is required and is the complete deploy config plus an optional
+        per-start engineApiKey. Empty bodies, invalid configs, and unavailable
+        key-file options are rejected before an instance is allocated. No stored
+        config or key is used as a fallback. A successful reply carries the new
+        instanceId and the instance status.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartRequest"
+      responses:
+        "200":
+          description: The instance started; the reply carries instanceId and status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+        "400":
+          description: The body or deploy config is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A foreground engine owns this API, or the start conflicts with a running engine.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/stop:
+    post:
+      tags: [engine]
+      operationId: stopEngine
+      summary: Stop exactly one instance or explicitly stop all instances.
+      description: |
+        The body must contain exactly one non-empty instanceId or {all: true}.
+        Empty and ambiguous requests are rejected; stop is never all by default.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StopRequest"
+      responses:
+        "200":
+          description: The stopped instance status, or all instance statuses for all:true.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StopResponse"
+        "400":
+          description: The stop target is empty, ambiguous, or malformed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: The instance ID is unknown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: An instance could not be stopped.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        The token comes from the `SPINLOOP_API_TOKEN` environment variable —
+        reachable through the Spinloop's adjacent `.env` — never from a flag, so
+        the secret stays out of the process table. When no token is configured
+        the API is unauthenticated, which `Listen` permits only on loopback.
+
+  responses:
+    Unauthorized:
+      description: The bearer token is missing or wrong.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    EngineListResponse:
+      type: object
+      required: [instances]
+      properties:
+        instances:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusResponse"
+
+    StopRequest:
+      type: object
+      description: Exactly one non-empty instanceId or all:true is required.
+      properties:
+        instanceId:
+          type: string
+        all:
+          type: boolean
+
+    StopResponse:
+      type: object
+      allOf:
+        - $ref: "#/components/schemas/StatusResponse"
+        - type: object
+          properties:
+            all:
+              type: boolean
+            instances:
+              type: array
+              items:
+                $ref: "#/components/schemas/StatusResponse"
+
+    StartRequest:
+      type: object
+      description: |
+        The body of a start request: what to run, and the key the engine is
+        gated with. Mirrors Go's daemon.StartRequest, which embeds a
+        DeployConfig.
+      allOf:
+        - $ref: '#/components/schemas/DeployConfig'
+        - type: object
+          properties:
+            engineApiKey:
+              type: string
+              description: |
+                The API key for this one engine instance. Supplied by the caller
+                with this start only; a later start never inherits it. A start
+                carrying a config and no key opens an ungated instance.
+
+                It is never returned. No reply, error, or log line produced by
+                this API contains it, and the daemon passes it to the engine
+                as a file path rather than an argument, so it does not appear
+                in the node's process list either.
+
+    StatusResponse:
+      type: object
+      description: The supervised engine's state. Mirrors Go's daemon.StatusResponse.
+      required: [state]
+      properties:
+        instanceId:
+          type: string
+          description: The daemon engine instance ID, distinct from any EC2 instance ID.
+        state:
+          type: string
+          enum: [idle, running, stopped, crashed]
+          description: |
+            `idle` means nothing has been started yet; `crashed` means the
+            engine exited unprompted, and is reported rather than restarted.
+        runner:
+          type: string
+          description: The engine being served, when known.
+          examples: [llamacpp, omlx, vllm, mtplx, unsloth]
+        model:
+          type: string
+          description: What it is serving, when known.
+        servedName:
+          type: string
+          description: |
+            The name the engine answers to — the served name its deploy config
+            or Spinloop set — reported beside `model` when set. An aliased
+            engine answers to both, and a caller may know either.
+        contextSize:
+          type: integer
+          description: |
+            The window the engine was started with — the context size its
+            deploy config or Spinloop declares. Reported beside the model on
+            the same terms the served name is: absent when the engine was
+            not started from a config that declares one.
+        uptimeSeconds:
+          type: integer
+          description: How long the engine has been running. Zero unless running.
+        logPath:
+          type: string
+          description: The engine's log file, when running under the daemon.
+        lastActiveAt:
+          type: string
+          format: date-time
+          description: |
+            When the engine last did any work, RFC 3339. Moved forward by a
+            sample showing requests in flight or a moved counter, and by an
+            engine start. Absent until an engine has run.
+        idleSeconds:
+          type: integer
+          description: Seconds since `lastActiveAt`. Absent when that is.
+        privateIp:
+          type: string
+          description: |
+            The node's private address in the network it runs on — a cloud
+            node's instance, in the control plane's VPC. Absent for a node
+            that has no such address (a local daemon, an instance with none
+            reported). A caller on the same network reaches the engine there;
+            a caller outside it uses the address `engine` carries.
+        engine:
+          allOf:
+            - $ref: '#/components/schemas/EngineEndpoint'
+          description: |
+            Where the running engine answers inference requests. Absent unless
+            an engine is running.
+        ready:
+          type: string
+          enum: [ready, not-ready]
+          description: |
+            Whether the running engine last answered its own health check,
+            distinct from `state` reaching `running` — the process can be
+            alive while still loading weights. Absent, not `not-ready`, when
+            it does not apply: no engine is running, the running engine's
+            runner has no known health-check convention, or this daemon
+            predates the check. Mirrored on Stats' `ready`, from the same
+            record.
+        version:
+          type: string
+          description: |
+            The spinloop binary's build-time version string, from
+            `main.version`. Set to "dev" when not overridden at build time.
+
+    EngineEndpoint:
+      type: object
+      description: |
+        Where the supervised engine serves. Parts rather than a URL on
+        purpose: the daemon knows its engine binds `127.0.0.1:9931`, which is
+        useless to anyone else, and it cannot know the name a client reaches
+        this host by — a LAN name, a tailscale name, a published container
+        port. The caller composes these against the host it already has. A node
+        that does know that name — a cloud node, whose control plane
+        publishes the instance's address — reports it in `host`.
+      required: [port]
+      properties:
+        host:
+          type: string
+          description: |
+            The name or address a client reaches the engine by, when the node
+            knows it. A daemon leaves it absent; a cloud node's status
+            fills it with the instance's published address.
+        port:
+          type: integer
+          description: |
+            The port the engine listens on — the engine's, never the control
+            API's. One is not derivable from the other.
+          examples: [9931, 8000]
+        path:
+          type: string
+          description: |
+            The OpenAI-compatible path prefix, when it is not the usual `/v1`.
+            Absent means the default.
+        loopbackOnly:
+          type: boolean
+          description: |
+            The engine is bound to loopback, so it answers only on that
+            machine. Lets a remote caller explain a refused connection rather
+            than merely suffer it.
+        requiresKey:
+          type: boolean
+          description: |
+            The engine was started with an API key, so a caller needs one. The
+            key itself is never reported under any endpoint: authorisation to
+            drive a node is not authorisation to be handed its engine's
+            credential.
+
+    Stats:
+      type: object
+      description: Collected engine and host metrics. Mirrors Go's metrics.Stats.
+      required: [state]
+      properties:
+        instanceId:
+          type: string
+          description: The daemon engine instance ID, distinct from any EC2 instance ID.
+        state:
+          type: string
+          enum: [idle, running, stopped, crashed]
+        runner:
+          type: string
+        modelId:
+          type: string
+        servedName:
+          type: string
+          description: |
+            The name the engine answers to beside the model id, mirroring
+            StatusResponse's `servedName` from the same record — so a caller
+            resolving a stopped host's model from its metrics gets the same
+            name a running host reports on its status.
+        contextSize:
+          type: integer
+          description: |
+            The window the engine was started with, mirroring StatusResponse's
+            `contextSize` from the same record — so a caller resolving a
+            stopped host's model from its metrics gets the same window a
+            running host reports on its status.
+        uptimeSeconds:
+          type: integer
+        tokens:
+          $ref: "#/components/schemas/TokenStats"
+        gpus:
+          type: array
+          items:
+            $ref: "#/components/schemas/GpuStat"
+        cpu:
+          $ref: "#/components/schemas/CpuStat"
+        memory:
+          $ref: "#/components/schemas/MemoryStat"
+        speed:
+          type: number
+          description: |
+            The engine's own generation rate in tokens per second, parsed
+            from the timing lines it prints into its captured output
+            (llama.cpp's print_timing figure today — its three-second
+            `tg_3s` rate where the line carries a usable one, its whole-task
+            `tg` average otherwise). Present only while
+            the engine runs and has printed a figure within the last sampler
+            interval; absent — never zero — for a stopped or quiet engine, an
+            engine that prints no rate, and a daemon that predates the
+            figure.
+        promptProgress:
+          type: number
+          description: |
+            How far through a prompt the engine is, as a percent (0–100),
+            parsed from the progress lines it prints into its captured
+            output (llama.cpp's print_timing `prompt processing` figure
+            today). Present only while the engine runs and has printed a
+            figure within the last sampler interval; absent — never zero —
+            for a stopped or quiet engine, an engine that prints no
+            progress, and a daemon that predates the figure.
+        promptEtaSeconds:
+          type: number
+          description: |
+            The estimated time remaining to complete the prompt, in
+            seconds, from how fast the progress fraction has been
+            advancing. Present only alongside `promptProgress` and once
+            two observations have established a rate of advance; absent
+            rather than guessed where no rate can yet be read.
+        history:
+          type: array
+          description: |
+            The retained system readings, oldest first — one per sampler tick
+            while an engine ran, covering at most the last 10 minutes. They
+            survive a stop (the readings up to the stop say what the engine
+            was doing until it stopped) and clear when the next engine
+            starts. Absent where no reading has been taken, on the same
+            absence-not-zero terms as the rest of the reply.
+          items:
+            $ref: "#/components/schemas/HistorySample"
+        errors:
+          type: array
+          description: Collection failures. An absent source is omitted rather than reported here.
+          items:
+            type: string
+        lastActiveAt:
+          type: string
+          format: date-time
+          description: |
+            When the engine last did any work, RFC 3339. The same value
+            `/v1/status` reports, from the same record. Reported whatever the
+            engine's state — a stopped engine still says when it last worked,
+            even though the figures above are absent. Absent until an engine
+            has run.
+        idleSeconds:
+          type: integer
+          description: Seconds since `lastActiveAt`. Absent when that is, and absent at zero.
+        ready:
+          type: string
+          enum: [ready, not-ready]
+          description: |
+            Whether the running engine last answered its own health check.
+            The same value `/v1/status` reports, from the same record.
+            Absent, not `not-ready`, when it does not apply: no engine is
+            running, its runner has no known health-check convention, or
+            this daemon predates the check.
+        retainUntil:
+          type: string
+          format: date-time
+          description: |
+            The cloud node's retention deadline, RFC 3339: the idle sweep
+            will not terminate the instance before it. A property of the cloud
+            instance, not the engine, so it is absent for local daemon nodes
+            and for cloud nodes without an update URL. The stats reply
+            carries it only while it is a time in the future — a passed
+            deadline keeps nothing, so it is dropped there and on this read.
+
+    TokenStats:
+      type: object
+      description: Per-engine token and request counters, read from its Prometheus endpoint.
+      properties:
+        running:
+          type: integer
+          description: Requests in flight (processing plus waiting/deferred).
+        counter:
+          type: integer
+          description: The sum of the engine's cumulative counters — the activity signal.
+        promptTokens:
+          type: integer
+        generationTokens:
+          type: integer
+        requests:
+          type: integer
+          description: |
+            The engine's cumulative request counter, present only where the
+            engine exposes one — vLLM's request_success_total. Absent for an
+            engine family whose metrics carry no cumulative request count
+            (llama.cpp's, today): a missing figure is not a zero, it is a
+            counter the engine never produced.
+
+    GpuStat:
+      type: object
+      description: One GPU's figures, from nvidia-smi.
+      properties:
+        index:
+          type: integer
+        name:
+          type: string
+          examples: ["NVIDIA L40S"]
+        utilization:
+          type: integer
+          description: Percent.
+        memoryUsed:
+          type: integer
+          description: Bytes.
+        memoryTotal:
+          type: integer
+          description: Bytes.
+        temperature:
+          type: integer
+          description: Degrees Celsius.
+
+    CpuStat:
+      type: object
+      description: Whole-host CPU utilisation.
+      properties:
+        utilization:
+          type: number
+          description: Percent.
+
+    MemoryStat:
+      type: object
+      description: System memory, in bytes.
+      properties:
+        total:
+          type: integer
+        used:
+          type: integer
+
+    HistorySample:
+      type: object
+      description: |
+        One retained reading of the host's figures, as the bar format plots
+        it: a 0-100% figure per series rather than the raw one. The field
+        names are one letter each. They were chosen because the readings
+        used to ride the remote relay over SSM, whose command output
+        truncated at 4KB, so forty samples had to fit that budget alongside
+        the current reading; the relay now speaks direct HTTP with no
+        truncation, but the shape is the relay's wire contract and stays.
+      required: [t]
+      properties:
+        t:
+          type: integer
+          description: When the reading was taken, unix seconds.
+        c:
+          type: number
+          description: Whole-host CPU utilisation, percent.
+        m:
+          type: number
+          description: System memory used over total, percent.
+        s:
+          type: number
+          description: |
+            The engine's generation rate in tokens per second, from the
+            timing lines its output carried during this tick's interval.
+            Absent where the engine printed no figure since the previous
+            tick — silence means nothing was generated, not a rate of zero.
+        p:
+          type: number
+          description: |
+            How far through a prompt the engine was, percent, from the
+            progress lines its output carried during this tick's interval.
+            Absent where the engine printed no progress figure since the
+            previous tick — silence means it was not processing a prompt,
+            not a progress of zero.
+        g:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistoryGPU"
+
+    HistoryGPU:
+      type: object
+      description: One GPU's figures in a retained reading, one-letter fields as its parent.
+      required: [i, u]
+      properties:
+        i:
+          type: integer
+          description: The GPU's index.
+        u:
+          type: integer
+          description: Utilisation, percent.
+        m:
+          type: number
+          description: Memory used over total, percent. Absent where the GPU reports no total.
+
+    DeployConfig:
+      type: object
+      description: |
+        What to serve, in the same shape `spinloop cloud deploy` derives from an
+        Spinloop. Mirrors Go's remote.DeployConfig. There is no default runner: an
+        unset or invalid one fails loudly rather than guessing.
+      required: [runner]
+      properties:
+        runner:
+          type: string
+          # The engines a deploy config can name. mtplx appears because a fleet
+          # node can be woken with it; it is not a cloud runner (no machine
+          # image). omlx is not a wakeable runner yet.
+          enum: [llamacpp, vllm, mtplx]
+        modelId:
+          type: string
+          description: The weights to serve — a Hugging Face repo, or a local path on the instance.
+        quant:
+          type: string
+          description: The quantisation to select, where the runner takes one.
+        contextSize:
+          type: integer
+        parallel:
+          type: integer
+          description: |
+            The number of concurrent request slots the engine should run
+            with. Zero/absent means unset: no parallelism flag is added, and
+            contextSize is used unscaled. Translated into each runner's own
+            flag at start time — llamacpp's ctx-size is scaled by this value,
+            since llama.cpp divides that budget across its parallel slots;
+            vllm's context is left unscaled, since its concurrency is bounded
+            independently via max-num-seqs.
+        servedModelName:
+          type: string
+          description: The name the endpoint advertises the model under.
+        serveArgs:
+          type: array
+          description: Runner-specific flags, pre-tokenised.
+          items:
+            type: string
+        companions:
+          type: object
+          description: |
+            Companion weights loaded beside the main weights, keyed by role.
+            Each value is a bare filename within the model's own Hugging Face
+            repo, never a path — the deployment decides where it lands on disk
+            and names it there itself. Omitted when there are none.
+          additionalProperties:
+            type: string
+          propertyNames:
+            enum: [draft, mmproj]
+        spinloopVersion:
+          type: string
+          description: |
+            The spinloop release the node's instances install at boot.
+            Empty or absent means the boot installs the latest published
+            release. A pin is normalised before it is sent — the leading v
+            of a release tag is not part of the version (1.26.1, not
+            v1.26.1). The node's control plane reads it when it
+            renders the boot script; the daemon does not act on it.
+        instanceType:
+          type: string
+          description: |
+            The EC2 instance type the node's instances launch as — a
+            family and size separated by a dot (g6e.xlarge). Empty or absent
+            means launch as the control plane's default type. A property of
+            the deployment: the node's control plane reads it when it
+            launches a fresh instance; a re-wake of a stopped instance keeps
+            the type it launched with. The daemon does not act on it.
+
+    Message:
+      type: object
+      description: A plain acknowledgement, where there is nothing to report but acceptance.
+      required: [message]
+      properties:
+        message:
+          type: string
+
+    LogsResponse:
+      type: object
+      description: |
+        A bounded slice of the engine's captured output, with the cursor needed
+        to read on from it.
+      required: [content, nextOffset, size]
+      properties:
+        content:
+          type: string
+          description: The slice of the log that was read.
+        nextOffset:
+          type: integer
+          format: int64
+          description: |
+            The position immediately after `content`. Pass it back as `offset`
+            to receive only what has been appended since.
+        size:
+          type: integer
+          format: int64
+          description: The log's current length, so a caller can see how far behind it is.
+        path:
+          type: string
+          description: The log file being read, matching `logPath` from status.
+        missing:
+          type: boolean
+          description: |
+            There is no log file: no engine has ever run here, or the daemon
+            forwards engine output to its own stdio. Distinct from a log that
+            exists and is empty.
+        staleOffset:
+          type: boolean
+          description: |
+            The requested `offset` is past the end of the log — it was truncated
+            or replaced — so resume from `nextOffset` rather than waiting for a
+            position that will never arrive.
+
+    Error:
+      type: object
+      description: The failure reply. Every non-2xx status carries one.
+      required: [error]
+      properties:
+        error:
+          type: string

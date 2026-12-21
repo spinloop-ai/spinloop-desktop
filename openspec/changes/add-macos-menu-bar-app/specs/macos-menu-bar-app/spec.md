@@ -1,0 +1,102 @@
+# Spec Delta
+
+## Purpose
+
+Provides a native macOS menu-bar experience for discovering Spinloop's machine-local configuration, observing local engine instances, and controlling them safely without changing the daemon implementation.
+
+## ADDED Requirements
+
+### Requirement: Menu-bar application bundle
+The application SHALL be distributed as a macOS `.app` bundle with `LSUIElement` set to true, so it runs as a menu-bar extra without a Dock icon.
+
+#### Scenario: Bundle inspection
+- **WHEN** the application bundle is built and its `Info.plist` is inspected
+- **THEN** the bundle contains `LSUIElement` with the value `true`
+
+### Requirement: Menu-bar template icon
+The application SHALL use a Spinloop template icon that follows macOS Human Interface Guidelines for menu-bar extras, including template rendering, small-size legibility, and an accessible name.
+
+#### Scenario: Icon presentation
+- **WHEN** the menu bar renders the Spinloop icon in light and dark appearances
+- **THEN** the icon uses template rendering rather than a fixed colour and remains legible at menu-bar size
+
+### Requirement: Vendored daemon OpenAPI contract
+The application SHALL use the daemon OpenAPI specification vendored at `macos/Contracts/openapi.yaml` as the contract source for app contract tests and CI. The contract SHALL describe the settled multi-engine instance routes and explicit stop targets, and the app SHALL NOT invent endpoints or add a compatibility layer for retired singular routes.
+
+#### Scenario: Contract-aligned instance request
+- **WHEN** the application requests engine instances, one instance's status, or that instance's metrics
+- **THEN** it uses `/v1/engines`, `/v1/engines/{instanceId}`, or `/v1/engines/{instanceId}/metrics` as defined by the vendored specification
+
+#### Scenario: Contract drift is visible
+- **WHEN** the vendored contract no longer defines a route or payload used by the app
+- **THEN** the contract test fails and CI reports the drift
+
+### Requirement: Running-engine statistics
+The application SHALL display daemon engine state and available status and metrics statistics, including model or runner identity, uptime, and available engine and host figures.
+
+#### Scenario: Running engine with optional statistics
+- **WHEN** the daemon reports a running engine and supplies status and metrics
+- **THEN** the menu-bar interface displays the available state, identity, uptime, and statistics
+
+#### Scenario: Missing optional statistic
+- **WHEN** a statistic is absent from a daemon response
+- **THEN** the interface marks it unavailable rather than displaying zero
+
+#### Scenario: Daemon request failure
+- **WHEN** a status or metrics request fails or returns an authentication error
+- **THEN** the interface reports the failure and marks previous data stale rather than presenting it as current
+
+### Requirement: Alias-based controls
+The application SHALL populate engine controls from aliases registered in the machine-local Spinloop configuration and SHALL NOT require a hard-coded alias list.
+
+#### Scenario: Registered aliases
+- **WHEN** the machine-local configuration contains registered aliases
+- **THEN** the application offers controls for those aliases in stable order
+
+#### Scenario: No registered aliases
+- **WHEN** the machine-local configuration has no aliases
+- **THEN** the application presents an empty-alias state and a way to resolve configuration instead of inventing controls
+
+### Requirement: Explicit CLI discovery
+The application SHALL support an explicitly configured Spinloop CLI path and known absolute CLI locations, and SHALL NOT depend solely on the `PATH` inherited by a GUI or launchd process. It SHALL invoke the CLI directly without sourcing a shell profile.
+
+#### Scenario: Launchd without shell PATH
+- **WHEN** the application is launched by launchd with no useful shell `PATH` and an explicit CLI path is configured
+- **THEN** it locates and uses that CLI
+
+#### Scenario: CLI cannot be found
+- **WHEN** no configured or known CLI can be located
+- **THEN** the application reports an actionable discovery error
+
+### Requirement: Explicit configuration discovery
+The application SHALL support an explicitly configured Spinloop configuration directory and honor `SPINLOOP_CONFIG_DIR`, `XDG_CONFIG_HOME`, and the home-directory fallback used by Spinloop's machine-local configuration.
+
+#### Scenario: Launchd configuration override
+- **WHEN** the application is launched by launchd without shell configuration variables and an explicit configuration directory is supplied
+- **THEN** it reads the aliases from that directory
+
+#### Scenario: Spinloop configuration precedence
+- **WHEN** configuration discovery is performed with Spinloop's environment variables
+- **THEN** it preserves the explicit app override, `SPINLOOP_CONFIG_DIR`, `XDG_CONFIG_HOME`, and home-directory resolution order
+
+### Requirement: Safe engine starting and stopping
+The application SHALL never stop all engines by default and SHALL require a non-empty `instanceId` or an explicit user-confirmed `all:true` request for a stop operation. Start actions SHALL use the discovered CLI and an explicit alias; they SHALL NOT implicitly stop or replace another engine.
+
+#### Scenario: Stop without an identifier
+- **WHEN** a user requests stop without an instance ID or explicit all-engine confirmation
+- **THEN** the application does not send a stop request
+
+#### Scenario: Instance stop
+- **WHEN** a user requests stop for an identified running instance
+- **THEN** the application sends a stop request containing that non-empty `instanceId`
+
+#### Scenario: Explicit stop-all
+- **WHEN** a user explicitly confirms an all-engine stop
+- **THEN** the application sends `{ "all": true }` only after that confirmation
+
+### Requirement: Stop controls remain available
+The application SHALL provide instance stop and explicitly confirmed stop-all controls when the vendored multi-engine contract supports them; it SHALL NOT disable controls merely because a retired singular contract lacks instance identity.
+
+#### Scenario: Multi-engine stop controls
+- **WHEN** the active vendored contract defines instance stop and explicit stop-all
+- **THEN** the application enables the appropriate controls and enforces the confirmation policy

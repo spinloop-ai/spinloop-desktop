@@ -1,0 +1,12 @@
+requireBranch: main
+
+ignore:
+  - "^build: release v"
+
+before:
+  - script: |
+      npm ci
+      npx openspec validate --all --strict
+      if [ -f Package.swift ]; then
+        swift test
+      fi
