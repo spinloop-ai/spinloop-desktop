@@ -1,5 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <rect width="1024" height="1024" fill="none"/>
-  <path d="M760 250 C650 150 350 150 260 280 C170 410 300 480 512 512 C724 544 854 614 764 744 C674 874 374 874 264 774"
-        fill="none" stroke="#000000" stroke-width="92" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Transparent canvas. The mask cuts a rounded-square opening from the X. -->
+  <defs>
+    <mask id="central-opening" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#ffffff"/>
+      <rect x="372.364" y="372.364" width="279.273" height="279.273" rx="69.818" fill="#000000"/>
+    </mask>
+  </defs>
+  <g mask="url(#central-opening)" fill="none" stroke="#000000" stroke-width="148.945" stroke-linecap="round">
+    <path d="M162.909 162.909L861.091 861.091M162.909 861.091L861.091 162.909"/>
+  </g>
+  <g fill="none" stroke="#000000" stroke-width="65.164" stroke-linecap="round">
+    <path id="orbit-top" d="M338.909 140.773A409.455 409.455 0 0 1 685.091 140.773"/>
+    <path id="orbit-right" d="M883.227 338.909A409.455 409.455 0 0 1 883.227 685.091"/>
+    <path id="orbit-bottom" d="M685.091 883.227A409.455 409.455 0 0 1 338.909 883.227"/>
+    <path id="orbit-left" d="M140.773 685.091A409.455 409.455 0 0 1 140.773 338.909"/>
+  </g>
 </svg>
