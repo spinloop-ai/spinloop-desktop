@@ -3,6 +3,36 @@ import XCTest
 @testable import SpinloopDesktopApp
 @testable import SpinloopDesktopCore
 
+private final class ControllerTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [URLRequest] = []
+
+    var requests: [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        lock.lock()
+        recorded.append(request)
+        lock.unlock()
+        let body: String
+        switch request.url?.path {
+        case "/v1/start":
+            body = #"{"instanceId":"one","state":"running"}"#
+        case "/v1/engines":
+            body = #"{"instances":[{"instanceId":"one","state":"running"}]}"#
+        case "/v1/engines/one/metrics", "/v1/stop":
+            body = "{}"
+        default:
+            body = "{}"
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(body.utf8), response)
+    }
+}
+
 final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     private let lock = NSLock()
     private var stopped: [StopRequest] = []
@@ -179,6 +209,17 @@ final class MenuBarControllerTests: XCTestCase {
         XCTAssertTrue(controller.menu.items.contains { $0.title == "Stale data — last refresh failed" })
     }
 
+    func testDaemonErrorDetailsDoNotReachLocalizedMenuError() async {
+        let client = FakeDaemonClient()
+        let secret = "daemon-echoed-layered-secret"
+        client.listError = DaemonClientError.httpStatus(500, secret)
+        let (controller, _, _, _) = makeController(client: client)
+        await controller.refresh().value
+        XCTAssertFalse(controller.errorMessage?.contains(secret) == true)
+        XCTAssertFalse(controller.menu.items.contains { $0.title.contains(secret) })
+        XCTAssertTrue(controller.errorMessage?.contains("HTTP 500") == true)
+    }
+
     func testMissingInstanceIDDoesNotEnableStop() async {
         let client = FakeDaemonClient()
         client.instances = [EngineInstance(instanceId: nil, state: .running)]
@@ -249,5 +290,44 @@ final class MenuBarControllerTests: XCTestCase {
         await task.value
         XCTAssertEqual(starter.recordedOutputByteCount, 2 * 1_048_576)
         XCTAssertEqual(controller.lastStartedInstanceID, "loud-instance")
+    }
+
+    func testDotEnvTokenAuthenticatesLongLivedStartListMetricsAndStop() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("Spinloop")
+        try Data("PROVIDER llamacpp\nMODEL org/model\n".utf8).write(to: source)
+        try Data("SPINLOOP_API_TOKEN=controller-dotenv-secret\n".utf8).write(to: directory.appendingPathComponent(".env"))
+        let config = try JSONSerialization.data(withJSONObject: ["aliases": ["registered": source.path]])
+        try config.write(to: directory.appendingPathComponent("config.json"))
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        defaults.set(directory.path, forKey: AppSettings.configDirectoryKey)
+        defaults.set("/usr/bin/true", forKey: AppSettings.cliPathKey)
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            starter: DaemonAliasStarter(transport: transport),
+            defaults: defaults,
+            environment: [:],
+            daemonTransport: transport
+        )
+        controller.reloadAliases()
+        let alias = try XCTUnwrap(controller.aliases.first)
+        await controller.startAlias(alias).value
+        await controller.refresh().value
+        await controller.stopInstance("one").value
+
+        let paths = transport.requests.map { $0.url?.path }
+        XCTAssertTrue(paths.contains("/v1/start"))
+        XCTAssertTrue(paths.contains("/v1/engines"))
+        XCTAssertTrue(paths.contains("/v1/engines/one/metrics"))
+        XCTAssertTrue(paths.contains("/v1/stop"))
+        for request in transport.requests {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer controller-dotenv-secret")
+            if let body = request.httpBody {
+                XCTAssertFalse(String(decoding: body, as: UTF8.self).contains("controller-dotenv-secret"))
+            }
+        }
+        XCTAssertNil(controller.errorMessage)
     }
 }

@@ -17,11 +17,15 @@ private struct ResolverCLIExecutor: CLIExecutor {
 private final class RecordingResolverCLIExecutor: CLIExecutor, @unchecked Sendable {
     private let lock = NSLock()
     private var environments: [[String: String]] = []
+    private var arguments: [[String]] = []
+    var onExecute: (() throws -> Void)?
 
     func execute(executable: URL, arguments: [String], environment: [String: String]) async throws -> CLIResult {
         lock.lock()
         environments.append(environment)
+        self.arguments.append(arguments)
         lock.unlock()
+        try onExecute?()
         return CLIResult(status: 0)
     }
 
@@ -29,6 +33,12 @@ private final class RecordingResolverCLIExecutor: CLIExecutor, @unchecked Sendab
         lock.lock()
         defer { lock.unlock() }
         return environments
+    }
+
+    var recordedArguments: [[String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return arguments
     }
 }
 
@@ -166,7 +176,7 @@ final class SpinloopAliasResolverTests: XCTestCase {
     func testProductionProcessFailureWithholdsCredentialOutput() async throws {
         let cases = [
             (parameter: "api-key", stream: "stdout"),
-            (parameter: "hft", stream: "stderr")
+            (parameter: "api-key", stream: "stderr")
         ]
         for testCase in cases {
             let source = try writeSource("PROVIDER llamacpp\nMODEL org/model\nPARAM \(testCase.parameter) = production-secret-placeholder\n")
@@ -226,7 +236,7 @@ final class SpinloopAliasResolverTests: XCTestCase {
                 alias: Alias(name: "registered", reference: source.path),
                 cli: cli,
                 configDirectory: temporaryDirectory.path,
-                environment: ["PATH": "/bin:/usr/bin", "AZURE_STORAGE_KEY": "azure-secret-placeholder"]
+                environment: ["PATH": "/bin:/usr/bin", "AZURE_REGION": "azure-secret-placeholder"]
             )
         } catch {
             caught = error
@@ -401,5 +411,136 @@ final class SpinloopAliasResolverTests: XCTestCase {
             let request = try await resolve(source)
             XCTAssertEqual(request.serveArgs, testCase.expected, "\(testCase.provider) verbose=\(testCase.value)")
         }
+    }
+
+    func testLayeredHuggingFaceCredentialsFailBeforeCLIAndDaemonRequest() async throws {
+        for layer in ["ENV", "dotenv"] {
+            let secret = "layered-\(layer)-hf-secret"
+            let sourceDirectory = temporaryDirectory.appendingPathComponent("layered-\(layer)")
+            let contents = layer == "ENV"
+                ? "PROVIDER llamacpp\nMODEL org/model\nENV hft=\(secret)\n"
+                : "PROVIDER llamacpp\nMODEL org/model\n"
+            let source = try writeSource(contents, directory: sourceDirectory)
+            if layer == "dotenv" {
+                try Data("HF_TOKEN=\(secret)\n".utf8).write(to: sourceDirectory.appendingPathComponent(".env"))
+            }
+            let executor = RecordingResolverCLIExecutor()
+            let transport = FakeTransport { request in self.response(request) }
+            let starter = DaemonAliasStarter(
+                resolver: SpinloopAliasResolver(executor: executor),
+                transport: transport
+            )
+            var caught: Error?
+            do {
+                _ = try await starter.start(
+                    alias: Alias(name: "registered", reference: source.path),
+                    cli: URL(fileURLWithPath: "/fake/spinloop"),
+                    configDirectory: temporaryDirectory.path,
+                    daemonURL: URL(string: "http://127.0.0.1:4599")!,
+                    environment: [:]
+                )
+            } catch {
+                caught = error
+            }
+            XCTAssertNotNil(caught, layer)
+            XCTAssertTrue(caught?.localizedDescription.contains("hf-token") == true, layer)
+            XCTAssertFalse(caught?.localizedDescription.contains(secret) == true, layer)
+            XCTAssertTrue(executor.recordedArguments.isEmpty, "unsupported credential reached CLI for \(layer)")
+            XCTAssertTrue(transport.requests.isEmpty, "unsupported credential reached daemon for \(layer)")
+        }
+    }
+
+    func testSupportedPresetAPIKeyIsMappedWithoutServeArgsDisclosure() async throws {
+        let preset = temporaryDirectory.appendingPathComponent("credential-preset.ini")
+        try Data("[friendly]\nhf = org/model\napi-key = preset-engine-secret\n".utf8).write(to: preset)
+        let source = try writeSource("PROVIDER llamacpp\nALIAS friendly\nPRESET \(preset.path)\n")
+        let request = try await resolve(source)
+        XCTAssertEqual(request.engineApiKey, "preset-engine-secret")
+        XCTAssertFalse(request.serveArgs?.contains("preset-engine-secret") == true)
+        XCTAssertFalse(request.serveArgs?.contains("--api-key") == true)
+    }
+
+    func testSourceChangeDuringProductionDryRunPreventsDeployment() async throws {
+        let source = try writeSource("PROVIDER llamacpp\nMODEL org/original\n")
+        let log = temporaryDirectory.appendingPathComponent("dry-run-arguments")
+        let cli = temporaryDirectory.appendingPathComponent("fake-cli")
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > '\(log.path)'\nprintf 'PROVIDER llamacpp\\nMODEL org/changed\\n' > '\(source.path)'\n"
+        try Data(script.utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        let transport = FakeTransport { request in self.response(request) }
+        let starter = DaemonAliasStarter(transport: transport)
+        var caught: Error?
+        do {
+            _ = try await starter.start(
+                alias: Alias(name: "registered", reference: source.path),
+                cli: cli,
+                configDirectory: temporaryDirectory.path,
+                daemonURL: URL(string: "http://127.0.0.1:4599")!,
+                environment: ["PATH": "/bin:/usr/bin"]
+            )
+        } catch {
+            caught = error
+        }
+        XCTAssertNotNil(caught)
+        XCTAssertTrue(caught?.localizedDescription.contains("changed") == true)
+        let arguments = try String(contentsOf: log, encoding: .utf8)
+            .split(separator: "\n")
+            .map(String.init)
+        XCTAssertEqual(arguments, ["serve", source.path, "--dry-run"])
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testPresetChangeDuringProductionDryRunPreventsDeployment() async throws {
+        let preset = temporaryDirectory.appendingPathComponent("changing-preset.ini")
+        let original = "[friendly]\nhf = org/original\n"
+        try Data(original.utf8).write(to: preset)
+        let source = try writeSource("PROVIDER llamacpp\nALIAS friendly\nPRESET \(preset.path)\n")
+        let executor = RecordingResolverCLIExecutor()
+        executor.onExecute = {
+            try Data("[friendly]\nhf = org/changed\n".utf8).write(to: preset)
+        }
+        let transport = FakeTransport { request in self.response(request) }
+        let starter = DaemonAliasStarter(
+            resolver: SpinloopAliasResolver(executor: executor),
+            transport: transport
+        )
+        var caught: Error?
+        do {
+            _ = try await starter.start(
+                alias: Alias(name: "registered", reference: source.path),
+                cli: URL(fileURLWithPath: "/fake/spinloop"),
+                configDirectory: temporaryDirectory.path,
+                daemonURL: URL(string: "http://127.0.0.1:4599")!,
+                environment: [:]
+            )
+        } catch {
+            caught = error
+        }
+        XCTAssertNotNil(caught)
+        XCTAssertTrue(caught?.localizedDescription.contains("changed") == true)
+        XCTAssertEqual(executor.recordedArguments, [["serve", source.path, "--dry-run"]])
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testRelativeAliasReferenceUsesSpinloopWorkingDirectoryRule() async throws {
+        let originalDirectory = FileManager.default.currentDirectoryPath
+        let workingDirectory = temporaryDirectory.appendingPathComponent("working-directory")
+        let configDirectory = temporaryDirectory.appendingPathComponent("different-config-directory")
+        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: configDirectory, withIntermediateDirectories: true)
+        let source = workingDirectory.appendingPathComponent("Spinloop")
+        try Data("PROVIDER llamacpp\nMODEL org/relative-alias\n".utf8).write(to: source)
+        let config = try JSONSerialization.data(withJSONObject: ["aliases": ["registered": "Spinloop"]])
+        try config.write(to: configDirectory.appendingPathComponent("config.json"))
+        XCTAssertTrue(FileManager.default.changeCurrentDirectoryPath(workingDirectory.path))
+        defer { _ = FileManager.default.changeCurrentDirectoryPath(originalDirectory) }
+
+        let request = try await SpinloopAliasResolver(executor: ResolverCLIExecutor()).resolve(
+            alias: Alias(name: "registered", reference: "Spinloop"),
+            cli: URL(fileURLWithPath: "/fake/spinloop"),
+            configDirectory: configDirectory.path,
+            environment: [:]
+        )
+        XCTAssertEqual(request.modelId, "org/relative-alias")
     }
 }

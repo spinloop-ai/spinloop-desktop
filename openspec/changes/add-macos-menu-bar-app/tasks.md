@@ -57,3 +57,10 @@
 - [x] 10.1 Treat all raw CLI output as potentially sensitive and return only generic exit/termination context from production and resolver failures; test arbitrary secret-only process output.
 - [x] 10.2 Remove raw environment values and references from resolution errors, returning instruction/location-only malformed-reference errors and testing malformed `ENV` instructions and `.env`-derived validation failures.
 - [x] 10.3 Return the layered environment snapshot with alias resolution and use its `SPINLOOP_API_TOKEN` for daemon Authorization; test `.env`-only, `ENV`-only, and authentication-failure behaviour without persisting or logging tokens.
+
+## 11. Layered credential and snapshot review fixes
+
+- [x] 11.1 Apply one fail-closed credential policy across process, `.env`, `ENV`, preset, and `PARAM` layers; cover `ENV hft` and `.env HF_TOKEN`, preserve supported engine API-key mapping, and prove unsupported secrets do not reach CLI, requests, errors, or logs.
+- [x] 11.2 Invoke dry-run with the explicit resolved source path/URL, preload source/preset content for derivation, and verify registration/source/preset/`.env` remain unchanged; cover cwd-relative aliases and production-path source/preset mutation tests without persisting secrets.
+- [x] 11.3 Withhold daemon non-2xx bodies, transport diagnostics, and decoder details from localized errors; add daemon-echo and UI-menu disclosure tests.
+- [x] 11.4 Use request-time layered token resolution for start, list, metrics, and stop, including the long-lived controller client; cover `.env`-only and `ENV`-only tokens, selected aliases, ambiguity, and non-persistence. Update OpenSpec and user documentation without archiving the change.

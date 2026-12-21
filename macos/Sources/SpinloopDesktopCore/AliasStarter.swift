@@ -42,7 +42,7 @@ public struct DaemonAliasStarter: AliasStarter {
         }.value
         let client = URLSessionDaemonClient(
             baseURL: daemonURL,
-            token: resolution.environment["SPINLOOP_API_TOKEN"],
+            tokenProvider: StaticDaemonTokenProvider(resolution.environment["SPINLOOP_API_TOKEN"]),
             transport: transport ?? URLSessionHTTPTransport()
         )
         return try await client.start(resolution.request)

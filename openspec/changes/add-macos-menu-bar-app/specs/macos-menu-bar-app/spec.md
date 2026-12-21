@@ -103,15 +103,27 @@ Start actions SHALL use the discovered CLI and an explicit machine-local alias, 
 - **THEN** the application reports the error and does not report a successful start
 
 ### Requirement: Credential-safe alias resolution
-The application SHALL preserve supported credential semantics without silently dropping credentials or exposing secrets. It SHALL map supported literal engine API keys to `engineApiKey`, preserve key-file paths, and reject Hugging Face tokens or unsupported credential forms without sending a request or including secret values in errors.
+Credentials SHALL follow one fail-closed policy across process, `.env`, `ENV`, preset, and `PARAM` layers. Supported literal engine API keys SHALL map to `engineApiKey`, key-file paths SHALL be preserved, and `SPINLOOP_API_TOKEN` SHALL be used only for daemon Authorization. Unsupported credentials SHALL fail before CLI, preset fetching, or daemon I/O and SHALL NOT appear in requests, errors, or logs.
 
 #### Scenario: Engine API key
-- **WHEN** a supported alias configuration contains a literal engine `api-key`
+- **WHEN** a supported alias configuration contains a literal engine `api-key` in a preset or `PARAM`
 - **THEN** the start request carries that value in `engineApiKey` and does not duplicate it in `serveArgs`
 
-#### Scenario: Hugging Face token
-- **WHEN** an alias configuration for any supported runner contains `hf-token` or `hft`
-- **THEN** resolution fails closed, no start request is sent, and neither `serveArgs` nor the error contains the token
+#### Scenario: Hugging Face token in any layer
+- **WHEN** an alias configuration for any supported runner contains `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `hf-token`, or `hft` in process environment, `.env`, `ENV`, a preset, or `PARAM`
+- **THEN** resolution fails closed before CLI or daemon I/O, no start request is sent, and neither `serveArgs`, `StartRequest`, nor the error contains the token
+
+#### Scenario: ENV hft
+- **WHEN** a Spinloop contains `ENV hft=<secret>`
+- **THEN** resolution fails closed without running the CLI and without exposing the value
+
+#### Scenario: Dotenv HF token
+- **WHEN** an adjacent `.env` contains `HF_TOKEN=<secret>`
+- **THEN** resolution fails closed before preset fetching or daemon I/O and without exposing the value
+
+#### Scenario: Unsupported environment engine credential
+- **WHEN** `.env` or `ENV` supplies an engine credential such as `api-key`, `API_KEY`, or another credential-named variable other than `SPINLOOP_API_TOKEN`
+- **THEN** resolution fails closed rather than silently dropping it or rendering it as an engine argument
 
 #### Scenario: Thrown CLI failure
 - **WHEN** the production CLI exits nonzero after writing arbitrary stdout or stderr
@@ -119,15 +131,38 @@ The application SHALL preserve supported credential semantics without silently d
 
 #### Scenario: Layered daemon token
 - **WHEN** `SPINLOOP_API_TOKEN` is supplied only by an adjacent `.env` or by Spinloop `ENV`
-- **THEN** the dry run and daemon Authorization use the same layered token without persisting or logging it
-- **AND** an authentication failure is propagated without exposing the token
+- **THEN** start, list, metrics, and stop requests use the same layered token without persisting or logging it
+- **AND** an authentication failure is propagated as a generic HTTP status without exposing the token or response body
+
+### Requirement: Layered daemon authentication for all operations
+The application SHALL resolve daemon authentication at request time using the selected alias's resolved environment. Without a selected alias it SHALL use a single registered alias or require all registered aliases to agree on one token; differing tokens SHALL fail closed rather than selecting one arbitrarily. Tokens SHALL NOT be stored in `UserDefaults` or logs.
+
+#### Scenario: Polling and stopping with dotenv token
+- **WHEN** the process environment has no `SPINLOOP_API_TOKEN` and the selected or sole alias supplies it through `.env`
+- **THEN** list, metrics, and stop requests carry its bearer token just like alias start
+
+#### Scenario: Ambiguous alias tokens
+- **WHEN** multiple aliases resolve to different daemon tokens and no alias is selected
+- **THEN** the client fails with a non-sensitive ambiguity error and sends no unauthenticated request
 
 ### Requirement: Alias source fidelity
-The application SHALL resolve preset paths and environment layers like Spinloop and render flags using each runner's own dialect. The dry run and deploy derivation SHALL use the same source and environment snapshot.
+Spinloop preset paths, environment layers, and runner dialects SHALL be preserved. Dry-run and derivation SHALL use identical preloaded source, preset, and environment content; the CLI SHALL receive the explicit resolved source path or URL. Registration and referenced content SHALL be rechecked after validation, with changes failing closed and no secret-bearing snapshot persisted.
 
 #### Scenario: Absolute and relative presets
 - **WHEN** a Spinloop names an absolute preset or a relative preset
 - **THEN** the absolute path is used unchanged and the relative path resolves beside the Spinloop source
+
+#### Scenario: Explicit source validation
+- **WHEN** an alias is started
+- **THEN** the CLI receives the resolved absolute local source path or explicit remote URL and derivation uses the content preloaded for that reference
+
+#### Scenario: Source or preset changes during validation
+- **WHEN** the registration, source, preset, or adjacent `.env` changes while the CLI dry run is running
+- **THEN** no deployment request is sent and the user is asked to retry
+
+#### Scenario: Relative alias working directory
+- **WHEN** a hand-edited alias contains a relative source reference
+- **THEN** it resolves against Spinloop's working-directory rule rather than being silently rebased onto the configuration directory
 
 #### Scenario: Environment precedence
 - **WHEN** process environment, `.env`, and Spinloop `ENV` values differ

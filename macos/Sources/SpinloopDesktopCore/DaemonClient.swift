@@ -5,18 +5,34 @@ public enum DaemonClientError: Error, Equatable, LocalizedError {
     case invalidInstanceID
     case httpStatus(Int, String)
     case invalidResponse(String)
+    case missingInstanceID
+    case transportFailure
+    case tokenResolutionFailed
+    case ambiguousToken
     case cancelled
 
     public var errorDescription: String? {
         switch self {
-        case .invalidURL(let value):
-            return "Invalid daemon address: \(value)"
+        case .invalidURL:
+            // Associated values are retained for source compatibility, but are
+            // never rendered: a URL can contain userinfo or another secret.
+            return "Invalid daemon address."
         case .invalidInstanceID:
             return "An instance ID is required for this daemon request."
-        case .httpStatus(let status, let message):
-            return "Daemon request failed (HTTP \(status))\(message.isEmpty ? "" : ": \(message)")"
-        case .invalidResponse(let message):
-            return "Invalid daemon response: \(message)"
+        case .httpStatus(let status, _):
+            // Daemon error payloads are not trusted UI text. They can echo any
+            // credential supplied by the caller or another configuration layer.
+            return "Daemon request failed (HTTP \(status)); response details were withheld."
+        case .invalidResponse:
+            return "Invalid daemon response; response details were withheld."
+        case .missingInstanceID:
+            return "Start response did not include an instance ID."
+        case .transportFailure:
+            return "Daemon request failed; check the daemon connection."
+        case .tokenResolutionFailed:
+            return "Cannot resolve the daemon token from the selected Spinloop configuration."
+        case .ambiguousToken:
+            return "Daemon token is ambiguous across aliases; select one alias and retry."
         case .cancelled:
             return "Daemon request cancelled."
         }
@@ -47,21 +63,43 @@ public protocol DaemonClient: Sendable {
     func stop(_ request: StopRequest) async throws
 }
 
+/// Resolves a bearer token at request time. A long-lived client must not capture
+/// only the process environment: Spinloop's .env and ENV layers can supply the
+/// same token used by alias start.
+public protocol DaemonTokenProviding: Sendable {
+    func token() async throws -> String?
+}
+
+public struct StaticDaemonTokenProvider: DaemonTokenProviding {
+    private let value: String?
+
+    public init(_ value: String?) {
+        self.value = value?.isEmpty == true ? nil : value
+    }
+
+    public func token() async throws -> String? {
+        value
+    }
+}
+
 /// A small client for the vendored multi-engine contract. It deliberately has
 /// no singular /v1/status, /v1/metrics, or stored-config fallback.
 public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
     public let baseURL: URL
     private let token: String?
+    private let tokenProvider: (any DaemonTokenProviding)?
     private let transport: any HTTPTransport
     private let decoder: JSONDecoder
 
     public init(
         baseURL: URL,
         token: String? = nil,
+        tokenProvider: (any DaemonTokenProviding)? = nil,
         transport: any HTTPTransport = URLSessionHTTPTransport()
     ) {
         self.baseURL = baseURL
         self.token = token?.isEmpty == true ? nil : token
+        self.tokenProvider = tokenProvider
         self.transport = transport
         self.decoder = JSONDecoder()
     }
@@ -88,7 +126,7 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         let body = try JSONEncoder().encode(request)
         let response: StartResponse = try await send(.post, path: "/v1/start", body: body)
         guard let id = response.instanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
-            throw DaemonClientError.invalidResponse("start response did not include an instanceId")
+            throw DaemonClientError.missingInstanceID
         }
         return response
     }
@@ -110,7 +148,7 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
             checked = try StopPolicy.request(instanceId: request.instanceId)
         }
         let data = try JSONEncoder().encode(checked)
-        let request = try makeRequest(.post, path: "/v1/stop", body: data)
+        let request = try await makeRequest(.post, path: "/v1/stop", body: data)
         _ = try await perform(request)
     }
 
@@ -120,29 +158,50 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
     }
 
     private func send<T: Decodable>(_ method: Method, path: String, body: Data? = nil) async throws -> T {
-        let request = try makeRequest(method, path: path, body: body)
+        let request = try await makeRequest(method, path: path, body: body)
         let data = try await perform(request)
         do {
             return try decoder.decode(T.self, from: data)
         } catch {
-            throw DaemonClientError.invalidResponse(redacted(error.localizedDescription))
+            // Decoder descriptions can contain response key paths. Do not send
+            // them to the UI, where a daemon may have echoed a secret.
+            throw DaemonClientError.invalidResponse("")
         }
     }
 
-    private func makeRequest(_ method: Method, path: String, body: Data? = nil) throws -> URLRequest {
+    private func makeRequest(_ method: Method, path: String, body: Data? = nil) async throws -> URLRequest {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            throw DaemonClientError.invalidURL(baseURL.absoluteString)
+            throw DaemonClientError.invalidURL("")
+        }
+        guard components.user == nil, components.password == nil else {
+            throw DaemonClientError.invalidURL("")
         }
         let basePath = components.percentEncodedPath
         components.percentEncodedPath = (basePath.hasSuffix("/") ? String(basePath.dropLast()) : basePath) + path
         guard let url = components.url else {
-            throw DaemonClientError.invalidURL(baseURL.absoluteString)
+            throw DaemonClientError.invalidURL("")
+        }
+        let resolvedToken: String?
+        if let tokenProvider {
+            do {
+                resolvedToken = try await tokenProvider.token()
+            } catch let error as DaemonClientError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Token-provider errors can include file or URL diagnostics;
+                // keep those details out of localized UI errors as well.
+                throw DaemonClientError.tokenResolutionFailed
+            }
+        } else {
+            resolvedToken = token
         }
         var request = URLRequest(url: url)
         request.httpMethod = method == .get ? "GET" : "POST"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let resolvedToken, !resolvedToken.isEmpty {
+            request.setValue("Bearer \(resolvedToken)", forHTTPHeaderField: "Authorization")
         }
         if let body {
             request.httpBody = body
@@ -153,21 +212,25 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
 
     @discardableResult
     private func perform(_ request: URLRequest) async throws -> Data {
-        let (data, response) = try await transport.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await transport.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Transport errors are not guaranteed to be secret-free either.
+            throw DaemonClientError.transportFailure
+        }
         guard let http = response as? HTTPURLResponse else {
-            throw DaemonClientError.invalidResponse("non-HTTP response")
+            throw DaemonClientError.invalidResponse("")
         }
         guard (200..<300).contains(http.statusCode) else {
-            let message = (try? decoder.decode(DaemonErrorPayload.self, from: data).error)
-                ?? String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw DaemonClientError.httpStatus(http.statusCode, redacted(message))
+            // Deliberately do not decode or copy the response body. The status
+            // is sufficient for localization and cannot echo a layered secret.
+            throw DaemonClientError.httpStatus(http.statusCode, "")
         }
         return data
-    }
-
-    private func redacted(_ message: String) -> String {
-        guard let token, !token.isEmpty else { return message }
-        return message.replacingOccurrences(of: token, with: "[redacted]")
     }
 
     private static func validInstanceID(_ id: String) throws -> String {

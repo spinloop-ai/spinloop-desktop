@@ -108,33 +108,40 @@ final class DaemonClientTests: XCTestCase {
             _ = try await client.start(StartRequest(runner: "llamacpp", modelId: "org/model"))
             XCTFail("start without an instance ID was reported as success")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("instanceId"))
+            XCTAssertTrue(error.localizedDescription.contains("instance ID"))
         }
     }
 
-    func testConnectionFailureIsSurfaced() async throws {
+    func testConnectionFailureIsSurfacedWithoutTransportDetails() async throws {
         let transport = FakeTransport { _ in
-            throw URLError(.notConnectedToInternet)
+            throw URLError(.notConnectedToInternet, userInfo: [NSLocalizedDescriptionKey: "secret-transport-detail"])
         }
         let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, transport: transport)
         do {
             _ = try await client.listInstances()
             XCTFail("connection failure was ignored")
         } catch {
-            XCTAssertTrue(error is URLError)
+            XCTAssertEqual(error as? DaemonClientError, .transportFailure)
+            XCTAssertFalse(error.localizedDescription.contains("secret-transport-detail"))
         }
         XCTAssertEqual(transport.requests.count, 1)
     }
 
-    func testAuthenticationAndErrorPayloadAreSurfaced() async throws {
-        let transport = FakeTransport { request in self.response(request, status: 401, body: #"{"error":"bad token"}"#) }
-        let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, token: "secret", transport: transport)
+    func testAuthenticationFailureWithholdsResponseBodyAndSecret() async throws {
+        let secret = "arbitrary-layered-secret"
+        let transport = FakeTransport { request in
+            self.response(request, status: 401, body: "{\"error\":\"bad token \(secret)\"}")
+        }
+        let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, token: secret, transport: transport)
         do {
             _ = try await client.listInstances()
             XCTFail("authentication error was ignored")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("bad token"))
+            XCTAssertEqual(error as? DaemonClientError, .httpStatus(401, ""))
+            XCTAssertTrue(error.localizedDescription.contains("HTTP 401"))
+            XCTAssertFalse(error.localizedDescription.contains(secret))
+            XCTAssertFalse(error.localizedDescription.contains("bad token"))
         }
-        XCTAssertEqual(transport.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer secret")
+        XCTAssertEqual(transport.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer \(secret)")
     }
 }

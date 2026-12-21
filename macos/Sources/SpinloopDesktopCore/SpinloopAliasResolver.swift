@@ -84,21 +84,46 @@ public struct SpinloopAliasResolver: AliasResolving {
         configDirectory: String,
         environment: [String: String]
     ) async throws -> AliasResolution {
-        // Load the source and construct the complete environment before CLI
-        // validation. The dry run and deploy derivation must see the same
-        // process, .env, ENV, and explicit config-directory values.
+        // Load every input before either path uses it. In particular, the
+        // preset is loaded here rather than being fetched again after the CLI
+        // has validated a potentially different file.
         let initial: AliasResolutionContext
         do {
-            initial = try await loadContext(alias: alias, configDirectory: configDirectory, environment: environment)
+            initial = try await loadContext(
+                alias: alias,
+                configDirectory: configDirectory,
+                environment: environment,
+                includePreset: true
+            )
         } catch {
-            throw DiscoveryError.aliasResolutionFailed(error.localizedDescription)
+            throw Self.resolutionError(error)
         }
 
+        // Derivation is deliberately completed before CLI execution. This makes
+        // credential rejection fail closed before even the dry-run process is
+        // started, and gives us a request derived from the preloaded preset.
+        let request: StartRequest
+        do {
+            try CredentialPolicy.validateEnvironment(context: initial)
+            request = try await DeployConfigDerivation(
+                selection: initial.selection,
+                source: initial.source,
+                presetSource: initial.preset,
+                variables: initial.variables,
+                session: session
+            ).makeRequest()
+        } catch {
+            throw Self.resolutionError(error)
+        }
+
+        // Never invoke the CLI with alias.name: that makes the CLI independently
+        // resolve the registry and the source a second time. An absolute local
+        // path or explicit URL is the reference for this exact loaded source.
         let result: CLIResult
         do {
             result = try await executor.execute(
                 executable: cli,
-                arguments: ["serve", alias.name, "--dry-run"],
+                arguments: ["serve", initial.source.cliReference, "--dry-run"],
                 environment: initial.variables
             )
         } catch {
@@ -114,32 +139,84 @@ public struct SpinloopAliasResolver: AliasResolving {
         }
 
         do {
-            // Re-read the registration after CLI validation so a stale menu
-            // snapshot cannot switch targets. Derive from the same source and
-            // environment snapshot that the dry run just validated.
-            let registered = try AliasStore.load(directory: configDirectory)
-                .first { $0.name == alias.name }
-            guard let registered, registered.reference == initial.reference else {
-                throw ResolutionFailure.invalid("alias \"\(alias.name)\" changed during CLI validation; retry the start")
-            }
-            var selection = initial.selection
-            try selection.expandReferences(using: initial.variables)
-            let request = try await DeployConfigDerivation(
-                selection: selection,
-                source: initial.source,
-                variables: initial.variables,
-                session: session
-            ).makeRequest()
-            return AliasResolution(request: request, environment: initial.variables)
+            // The CLI reads the explicit reference itself. Reload the registry,
+            // source, preset, and adjacent .env afterwards and require identical
+            // content before using the precomputed request. A change therefore
+            // fails closed instead of validating one deployment and sending
+            // another. No secret-bearing snapshot is written to disk.
+            try await verifyUnchanged(
+                initial,
+                alias: alias,
+                configDirectory: configDirectory,
+                environment: environment
+            )
         } catch {
-            throw DiscoveryError.aliasResolutionFailed(error.localizedDescription)
+            throw DiscoveryError.aliasResolutionFailed(
+                "alias source or preset changed during CLI validation; retry the start"
+            )
         }
+        return AliasResolution(request: request, environment: initial.variables)
+    }
+
+    /// Resolves only the layered environment, without running the CLI or
+    /// deriving an engine request. The long-lived daemon client uses this for
+    /// list/metrics/stop authentication as well as alias start.
+    public func resolveEnvironment(
+        alias: Alias,
+        configDirectory: String,
+        environment: [String: String]
+    ) async throws -> [String: String] {
+        let context = try await loadContext(
+            alias: alias,
+            configDirectory: configDirectory,
+            environment: environment,
+            includePreset: false
+        )
+        return context.variables
+    }
+
+    private static func resolutionError(_ error: Error) -> DiscoveryError {
+        if let failure = error as? ResolutionFailure {
+            return .aliasResolutionFailed(failure.errorDescription ?? "the resolved configuration is invalid")
+        }
+        if let discovery = error as? DiscoveryError {
+            return .aliasResolutionFailed(discovery.errorDescription ?? "the resolved configuration is unavailable")
+        }
+        // URLSession, file, and decoder errors are not safe UI text: they can
+        // contain a URL, path, or arbitrary response content.
+        return .aliasResolutionFailed("the resolved configuration could not be read")
+    }
+
+    private func verifyUnchanged(
+        _ initial: AliasResolutionContext,
+        alias: Alias,
+        configDirectory: String,
+        environment: [String: String]
+    ) async throws {
+        let current = try await loadContext(
+            alias: alias,
+            configDirectory: configDirectory,
+            environment: environment,
+            includePreset: true
+        )
+        guard current.reference == initial.reference,
+              sameSource(current.source, initial.source),
+              sameSource(current.preset, initial.preset),
+              sameSource(current.dotEnv, initial.dotEnv) else {
+            throw ResolutionFailure.invalid("alias inputs changed during CLI validation")
+        }
+    }
+
+    private func sameSource(_ lhs: ResolvedSource?, _ rhs: ResolvedSource?) -> Bool {
+        if lhs == nil || rhs == nil { return lhs == nil && rhs == nil }
+        return lhs!.location.absoluteString == rhs!.location.absoluteString && lhs!.text == rhs!.text
     }
 
     private func loadContext(
         alias: Alias,
         configDirectory: String,
-        environment: [String: String]
+        environment: [String: String],
+        includePreset: Bool
     ) async throws -> AliasResolutionContext {
         let registered = try AliasStore.load(directory: configDirectory)
             .first { $0.name == alias.name }
@@ -155,22 +232,27 @@ public struct SpinloopAliasResolver: AliasResolving {
         // The explicit app/launchd directory is a machine-local override. Use
         // it for both alias lookup and $SPINLOOP_CONFIG_DIR expansion.
         variables["SPINLOOP_CONFIG_DIR"] = configDirectory
+        var dotEnvValues: [String: String] = [:]
+        var dotEnvSnapshot: ResolvedSource?
         if source.location.isFileURL {
-            let dotEnv = source.location.deletingLastPathComponent().appendingPathComponent(".env")
-            if FileManager.default.fileExists(atPath: dotEnv.path) {
-                let contents = try String(contentsOf: dotEnv, encoding: .utf8)
-                var dotEnvValues: [String: String] = [:]
+            let dotEnvURL = source.location.deletingLastPathComponent().appendingPathComponent(".env")
+            if FileManager.default.fileExists(atPath: dotEnvURL.path) {
+                let data = try Data(contentsOf: dotEnvURL)
+                guard let contents = String(data: data, encoding: .utf8) else {
+                    throw ResolutionFailure.invalid("adjacent .env is not UTF-8")
+                }
+                dotEnvSnapshot = ResolvedSource(text: contents, location: dotEnvURL)
+                // Match Spinloop's ParseEnvFile: whitespace and surrounding
+                // double quotes are stripped, blank/empty entries are skipped,
+                // and the last repeated key wins. `export` is not special syntax.
                 for line in contents.split(separator: "\n", omittingEmptySubsequences: false) {
                     let text = line.trimmingCharacters(in: .whitespaces)
                     guard !text.isEmpty, !text.hasPrefix("#") else { continue }
-                    let entry = text.hasPrefix("export ") ? String(text.dropFirst(7)) : text
-                    guard let separator = entry.firstIndex(of: "=") else { continue }
-                    let key = String(entry[..<separator]).trimmingCharacters(in: .whitespaces)
-                    var value = String(entry[entry.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
+                    guard let separator = text.firstIndex(of: "=") else { continue }
+                    let key = String(text[..<separator]).trimmingCharacters(in: .whitespaces)
+                    var value = String(text[text.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
                     value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
                     guard !key.isEmpty, !value.isEmpty else { continue }
-                    // Parse the whole file first so the last repeated key wins,
-                    // just as Spinloop's ParseEnvFile does.
                     dotEnvValues[key] = value
                 }
                 // .env fills gaps only. A non-empty process environment value
@@ -188,15 +270,48 @@ public struct SpinloopAliasResolver: AliasResolving {
             variables[item.key] = try EnvironmentReferences.expand(
                 item.value,
                 variables: variables,
-                location: "ENV \(item.key)"
+                location: CredentialPolicy.environmentLocation(item.key)
             )
         }
         variables["SPINLOOP_CONFIG_DIR"] = configDirectory
+
+        var expandedSelection = selection
+        var presetSnapshot: ResolvedSource?
+        if includePreset {
+            // Reject environment credentials before fetching a remote preset or
+            // starting any other deployment-related I/O.
+            let preliminary = AliasResolutionContext(
+                reference: registered.reference,
+                source: source,
+                selection: selection,
+                variables: variables,
+                processEnvironment: environment,
+                dotEnvValues: dotEnvValues,
+                dotEnv: dotEnvSnapshot,
+                preset: nil
+            )
+            try CredentialPolicy.validateEnvironment(context: preliminary)
+            try expandedSelection.expandReferences(using: variables)
+            let derivation = DeployConfigDerivation(
+                selection: expandedSelection,
+                source: source,
+                presetSource: nil,
+                variables: variables,
+                session: session
+            )
+            if let location = try derivation.resolvedPresetLocation() {
+                presetSnapshot = try await SourceLoader(session: session).load(location: location)
+            }
+        }
         return AliasResolutionContext(
             reference: registered.reference,
             source: source,
-            selection: selection,
-            variables: variables
+            selection: expandedSelection,
+            variables: variables,
+            processEnvironment: environment,
+            dotEnvValues: dotEnvValues,
+            dotEnv: dotEnvSnapshot,
+            preset: presetSnapshot
         )
     }
 }
@@ -204,6 +319,10 @@ public struct SpinloopAliasResolver: AliasResolving {
 private struct ResolvedSource {
     let text: String
     let location: URL
+
+    var cliReference: String {
+        location.isFileURL ? location.path : location.absoluteString
+    }
 }
 
 private struct AliasResolutionContext {
@@ -211,6 +330,10 @@ private struct AliasResolutionContext {
     let source: ResolvedSource
     var selection: SpinloopSelection
     let variables: [String: String]
+    let processEnvironment: [String: String]
+    let dotEnvValues: [String: String]
+    let dotEnv: ResolvedSource?
+    let preset: ResolvedSource?
 }
 
 private struct SourceLoader {
@@ -229,6 +352,9 @@ private struct SourceLoader {
             guard let url = components.url else {
                 throw ResolutionFailure.invalid("invalid Spinloop URL")
             }
+            guard components.user == nil, components.password == nil else {
+                throw ResolutionFailure.invalid("Spinloop URL credentials are not supported")
+            }
             return try await load(location: url)
         }
 
@@ -236,8 +362,12 @@ private struct SourceLoader {
         if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
             path = (trimmed as NSString).expandingTildeInPath
         } else {
-            path = (configDirectory as NSString).appendingPathComponent(trimmed)
+            // Spinloop stores aliases as absolute paths, but a hand-edited
+            // relative reference is resolved by the CLI against its cwd. Match
+            // that rule rather than silently rebasing it onto config.json.
+            path = (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(trimmed)
         }
+        _ = configDirectory // retained in the signature for call-site symmetry
         var url = URL(fileURLWithPath: path)
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
@@ -365,7 +495,7 @@ private struct SpinloopSelection {
             let value = try EnvironmentReferences.expand(
                 parameter.value,
                 variables: variables,
-                location: "PARAM \(parameter.key)"
+                location: "PARAM"
             )
             return (key: parameter.key, value: value)
         }
@@ -526,11 +656,118 @@ private struct PresetDocument {
     }
 }
 
+/// One fail-closed policy for every configuration layer. Spinloop can use
+/// environment credentials in its local process, but the daemon StartRequest has
+/// no environment channel. The only environment credential the app can represent
+/// is SPINLOOP_API_TOKEN for daemon Authorization. Literal engine api-key and
+/// api-key-file parameters retain their explicit, runner-checked mapping below.
+private enum CredentialPolicy {
+    static let daemonToken = "SPINLOOP_API_TOKEN"
+
+    static func validateEnvironment(context: AliasResolutionContext) throws {
+        try validateLayer(context.processEnvironment)
+        try validateLayer(context.dotEnvValues)
+        for item in context.selection.environment {
+            // An explicitly named HF/engine credential is rejected even when an
+            // ENV instruction tries to clear it. This also prevents a secret in
+            // a lower layer from being hidden by a later empty override.
+            if isHuggingFaceCredential(item.key) || isEngineEnvironmentCredential(item.key) {
+                try rejectEnvironmentCredential(item.key)
+            }
+            try validateLayer([item.key: item.value])
+        }
+    }
+
+    static func validateParameter(_ parameter: PresetParameter) throws {
+        let name = normalized(parameter.key)
+        if isHuggingFaceCredential(name) {
+            throw huggingFaceError()
+        }
+        // These are the two parameter forms handled by
+        // flagsPreservingCredentials. Every other credential-named parameter is
+        // unsupported rather than being rendered as a raw engine argument.
+        if ["API_KEY", "APIKEY", "API_KEY_FILE", "APIKEYFILE"].contains(name) {
+            return
+        }
+        if isCredentialName(name) {
+            throw ResolutionFailure.invalid(
+                "credential parameter cannot be represented safely for daemon deployment; use a supported engine api-key parameter"
+            )
+        }
+    }
+
+    private static func validateLayer(_ layer: [String: String]) throws {
+        for (key, value) in layer where !value.isEmpty {
+            if key == daemonToken { continue }
+            if isHuggingFaceCredential(key) || isEngineEnvironmentCredential(key) || isCredentialName(key) {
+                try rejectEnvironmentCredential(key)
+            }
+        }
+    }
+
+    private static func rejectEnvironmentCredential(_ key: String) throws {
+        if isHuggingFaceCredential(key) { throw huggingFaceError() }
+        throw ResolutionFailure.invalid(
+            "an environment credential cannot be represented safely for daemon deployment; use SPINLOOP_API_TOKEN for daemon authentication or a supported engine api-key parameter"
+        )
+    }
+
+    private static func huggingFaceError() -> ResolutionFailure {
+        .invalid("HF_TOKEN, hf-token, and hft are credentials and cannot be represented safely for daemon deployment; remove them or use a supported credential mechanism")
+    }
+
+    static func environmentLocation(_ key: String) -> String {
+        let name = normalized(key)
+        if ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HFT", "API_KEY", "API_KEY_FILE", "SPINLOOP_API_TOKEN"].contains(name) {
+            return "ENV \(name)"
+        }
+        return "ENV"
+    }
+
+    private static func normalized(_ key: String) -> String {
+        key.trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+            .replacingOccurrences(of: "-", with: "_")
+    }
+
+    private static func isHuggingFaceCredential(_ key: String) -> Bool {
+        ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HFT"].contains(normalized(key))
+    }
+
+    private static func isEngineEnvironmentCredential(_ key: String) -> Bool {
+        ["API_KEY", "APIKEY", "API_KEY_FILE", "APIKEYFILE", "ENGINE_API_KEY", "ENGINE_KEY", "ENGINE_API_KEY_FILE"].contains(normalized(key))
+    }
+
+    private static func isCredentialName(_ key: String) -> Bool {
+        let name = normalized(key)
+        if ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS", "KEY"].contains(name) {
+            return true
+        }
+        return name.hasSuffix("_TOKEN")
+            || name.hasSuffix("_SECRET")
+            || name.hasSuffix("_PASSWORD")
+            || name.hasSuffix("_PASSWD")
+            || name.hasSuffix("_API_KEY")
+            || name.hasSuffix("_APIKEY")
+            || name.hasSuffix("_PRIVATE_KEY")
+            || name.hasSuffix("_KEY")
+            || name.hasSuffix("_ACCESS_KEY_ID")
+            || name.hasSuffix("_SECRET_ACCESS_KEY")
+            || name.contains("_ACCESS_KEY_")
+    }
+}
+
 private struct DeployConfigDerivation {
     let selection: SpinloopSelection
     let source: ResolvedSource
+    let presetSource: ResolvedSource?
     let variables: [String: String]
     let session: URLSession
+
+    func resolvedPresetLocation() throws -> URL? {
+        guard !selection.preset.isEmpty else { return nil }
+        return try presetLocation(selection.preset, source: source)
+    }
 
     func makeRequest() async throws -> StartRequest {
         let runner: String
@@ -543,9 +780,17 @@ private struct DeployConfigDerivation {
         var global: [PresetParameter] = []
         var section: [PresetParameter] = []
         if !selection.preset.isEmpty {
-            let location = try presetLocation(selection.preset, source: source)
-            let presetSource = try await SourceLoader(session: session).load(location: location)
-            let document = try PresetDocument.parse(presetSource.text)
+            let preset: ResolvedSource
+            if let presetSource {
+                preset = presetSource
+            } else if let location = try resolvedPresetLocation() {
+                // This fallback is useful for isolated derivation callers. The
+                // production resolver always supplies the preloaded snapshot.
+                preset = try await SourceLoader(session: session).load(location: location)
+            } else {
+                throw ResolutionFailure.invalid("preset reference is invalid")
+            }
+            let document = try PresetDocument.parse(preset.text)
             global = try document.global.map { try expand($0) }
             section = try document.select(selection.alias).map { try expand($0) }
         }
@@ -621,7 +866,7 @@ private struct DeployConfigDerivation {
             value: try EnvironmentReferences.expand(
                 parameter.value,
                 variables: variables,
-                location: "preset parameter \(parameter.key)"
+                location: "preset parameter"
             )
         )
     }
@@ -629,6 +874,9 @@ private struct DeployConfigDerivation {
     private func presetLocation(_ value: String, source: ResolvedSource) throws -> URL {
         if let components = URLComponents(string: value), let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https" {
             guard let url = components.url else { throw ResolutionFailure.invalid("invalid preset URL") }
+            guard components.user == nil, components.password == nil else {
+                throw ResolutionFailure.invalid("preset URL credentials are not supported")
+            }
             return url
         }
         if (value as NSString).isAbsolutePath {
@@ -702,11 +950,19 @@ private struct DeployConfigDerivation {
     /// unsupported credential forms fail closed without including their values
     /// in an error or sending a request.
     private static func flagsPreservingCredentials(_ layers: [[PresetParameter]], runner: String) throws -> (serveArgs: [String], engineApiKey: String?) {
+        // Validate every layer before merging, so a higher layer cannot hide a
+        // credential that was present in the preset or an earlier PARAM line.
+        for layer in layers {
+            for parameter in layer {
+                try CredentialPolicy.validateParameter(parameter)
+            }
+        }
         let merged = mergedParameters(layers, runner: runner)
         var retained: [PresetParameter] = []
         var engineApiKey: String?
         var apiKeyFile: String?
         for parameter in merged {
+            try CredentialPolicy.validateParameter(parameter)
             let name = canonical(parameter.key, runner: runner)
             let value = parameter.value.trimmingCharacters(in: .whitespaces)
             switch name {
@@ -838,6 +1094,9 @@ private struct DeployConfigDerivation {
         let value = raw.contains("://") ? raw : "http://\(raw)"
         guard let components = URLComponents(string: value), let host = components.host else {
             throw ResolutionFailure.invalid("invalid BASEURL; expected a URL with a host")
+        }
+        guard components.user == nil, components.password == nil else {
+            throw ResolutionFailure.invalid("BASEURL credentials are not supported for daemon deployment")
         }
         var result = [PresetParameter(key: "host", value: host)]
         if let port = components.port { result.append(PresetParameter(key: "port", value: String(port))) }

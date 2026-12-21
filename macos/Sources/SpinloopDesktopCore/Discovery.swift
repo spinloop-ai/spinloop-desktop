@@ -77,13 +77,15 @@ public enum AliasStore {
         do {
             data = try Data(contentsOf: URL(fileURLWithPath: path))
         } catch {
-            throw DiscoveryError.malformedConfiguration(error.localizedDescription)
+            throw DiscoveryError.malformedConfiguration("\(path): configuration is unreadable")
         }
         let document: ConfigDocument
         do {
             document = try JSONDecoder().decode(ConfigDocument.self, from: data)
         } catch {
-            throw DiscoveryError.malformedConfiguration("\(path): \(error.localizedDescription)")
+            // JSON decoder descriptions can contain key paths and values. Keep
+            // them out of menu errors, which may be rendered alongside secrets.
+            throw DiscoveryError.malformedConfiguration("\(path): invalid configuration")
         }
         return (document.aliases ?? [:])
             .map { Alias(name: $0.key, reference: $0.value) }
@@ -230,7 +232,9 @@ public struct ProcessCLIExecutor: CLIExecutor {
         do {
             try process.run()
         } catch {
-            throw DiscoveryError.cliFailed(error.localizedDescription)
+            // Process launch errors can include an executable path or other
+            // arbitrary text. Keep the public failure non-sensitive as well.
+            throw CLIProcessFailure(reason: "could not start CLI")
         }
 
         let outputBuffer = CLIOutputBuffer()

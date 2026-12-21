@@ -8,6 +8,7 @@ public final class MenuBarController: NSObject {
     public let client: DaemonClient
     public let starter: AliasStarter
     public let pollingIntervalNanoseconds: UInt64
+    private let layeredTokenProvider: LayeredDaemonTokenProvider?
 
     public private(set) var aliases: [Alias] = []
     public private(set) var instances: [EngineInstance] = []
@@ -32,7 +33,8 @@ public final class MenuBarController: NSObject {
         starter: AliasStarter? = nil,
         defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        pollingIntervalNanoseconds: UInt64 = 5_000_000_000
+        pollingIntervalNanoseconds: UInt64 = 5_000_000_000,
+        daemonTransport: (any HTTPTransport)? = nil
     ) {
         self.defaults = defaults
         self.environment = environment
@@ -41,9 +43,20 @@ public final class MenuBarController: NSObject {
             ?? environment["SPINLOOP_DAEMON_URL"]
             ?? "http://127.0.0.1:4242"
         let baseURL = URL(string: address) ?? URL(string: "http://127.0.0.1:4242")!
+        let initialDirectory = (try? ConfigurationDiscovery.directory(
+            explicit: defaults.string(forKey: AppSettings.configDirectoryKey),
+            environment: environment
+        )) ?? environment["SPINLOOP_CONFIG_DIR"]
+            ?? (NSHomeDirectory() as NSString).appendingPathComponent(".config/spinloop")
+        let provider = LayeredDaemonTokenProvider(
+            environment: environment,
+            configDirectory: initialDirectory
+        )
+        self.layeredTokenProvider = provider
         self.client = client ?? URLSessionDaemonClient(
             baseURL: baseURL,
-            token: environment["SPINLOOP_API_TOKEN"]
+            tokenProvider: provider,
+            transport: daemonTransport ?? URLSessionHTTPTransport()
         )
         self.starter = starter ?? DaemonAliasStarter()
         super.init()
@@ -90,6 +103,7 @@ public final class MenuBarController: NSObject {
                 environment: environment
             )
             aliases = try AliasStore.load(directory: directory)
+            layeredTokenProvider?.update(configDirectory: directory)
             aliasErrorMessage = nil
         } catch {
             aliases = []
@@ -186,6 +200,7 @@ public final class MenuBarController: NSObject {
     @discardableResult
     public func startAlias(_ alias: Alias) -> Task<Void, Never> {
         lastStartedInstanceID = nil
+        layeredTokenProvider?.select(alias: alias)
         return Task { @MainActor in
             do {
                 let cli = try CLIDiscovery.resolve(
@@ -196,6 +211,8 @@ public final class MenuBarController: NSObject {
                     explicit: defaults.string(forKey: AppSettings.configDirectoryKey),
                     environment: environment
                 )
+                layeredTokenProvider?.update(configDirectory: directory)
+                layeredTokenProvider?.select(alias: alias)
                 let response = try await starter.start(
                     alias: alias,
                     cli: cli,

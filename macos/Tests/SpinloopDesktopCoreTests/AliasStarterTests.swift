@@ -104,7 +104,7 @@ final class AliasStarterTests: XCTestCase {
 
         XCTAssertEqual(response.instanceId, "engine-7")
         XCTAssertEqual(executor.recordedCalls.count, 1)
-        XCTAssertEqual(executor.recordedCalls[0].1, ["serve", "registered", "--dry-run"])
+        XCTAssertEqual(executor.recordedCalls[0].1, ["serve", source.path, "--dry-run"])
         XCTAssertEqual(executor.recordedCalls[0].2["SPINLOOP_CONFIG_DIR"], temporaryDirectory.path)
         XCTAssertEqual(transport.requests.count, 1)
         let request = transport.requests[0]
@@ -173,8 +173,8 @@ final class AliasStarterTests: XCTestCase {
             )
             XCTFail("authentication failure was reported as success")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("bad token"))
-            XCTAssertTrue(error.localizedDescription.contains("[redacted]"))
+            XCTAssertTrue(error.localizedDescription.contains("HTTP 401"))
+            XCTAssertFalse(error.localizedDescription.contains("bad token"))
             XCTAssertFalse(error.localizedDescription.contains("dotenv-secret"))
         }
         XCTAssertEqual(transport.requests.count, 1)
@@ -246,7 +246,8 @@ final class AliasStarterTests: XCTestCase {
             )
             XCTFail("HTTP failure was reported as success")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("daemon refused start"))
+            XCTAssertTrue(error.localizedDescription.contains("HTTP 500"))
+            XCTAssertFalse(error.localizedDescription.contains("daemon refused start"))
         }
         XCTAssertEqual(transport.requests.count, 1)
     }
