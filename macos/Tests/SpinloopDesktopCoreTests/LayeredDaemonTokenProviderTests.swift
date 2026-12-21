@@ -86,7 +86,8 @@ final class LayeredDaemonTokenProviderTests: XCTestCase {
                 try Data("SPINLOOP_API_TOKEN=valid-secret\nHF_TOKEN=\(secret)\n".utf8).write(to: source.deletingLastPathComponent().appendingPathComponent(".env"))
             } else {
                 source = try writeAlias(environment: "valid-secret")
-                try Data("ENV hft=\(secret)\n".utf8).write(to: source, options: .appending)
+                let existing = try Data(contentsOf: source)
+                try (existing + Data("ENV hft=\(secret)\n".utf8)).write(to: source)
                 try? FileManager.default.removeItem(at: source.deletingLastPathComponent().appendingPathComponent(".env"))
             }
             let provider = LayeredDaemonTokenProvider(environment: [:], configDirectory: temporaryDirectory.path)
