@@ -7,6 +7,7 @@ public final class MenuBarController: NSObject {
     public let environment: [String: String]
     public let client: DaemonClient
     public let starter: AliasStarter
+    public let pollingIntervalNanoseconds: UInt64
 
     public private(set) var aliases: [Alias] = []
     public private(set) var instances: [EngineInstance] = []
@@ -22,16 +23,19 @@ public final class MenuBarController: NSObject {
     private var statusItem: NSStatusItem?
     public private(set) var menu = NSMenu()
     private var refreshTask: Task<Void, Never>?
+    private var pollingTask: Task<Void, Never>?
     private var refreshGeneration = 0
 
     public init(
         client: DaemonClient? = nil,
         starter: AliasStarter? = nil,
         defaults: UserDefaults = .standard,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        pollingIntervalNanoseconds: UInt64 = 5_000_000_000
     ) {
         self.defaults = defaults
         self.environment = environment
+        self.pollingIntervalNanoseconds = pollingIntervalNanoseconds
         let address = defaults.string(forKey: AppSettings.daemonURLKey)
             ?? environment["SPINLOOP_DAEMON_URL"]
             ?? "http://127.0.0.1:4242"
@@ -53,6 +57,28 @@ public final class MenuBarController: NSObject {
         statusItem = item
         reloadAliases()
         refresh()
+        startPolling()
+    }
+
+    deinit {
+        pollingTask?.cancel()
+        refreshTask?.cancel()
+    }
+
+    public func stopPolling() {
+        pollingTask?.cancel()
+        pollingTask = nil
+    }
+
+    private func startPolling() {
+        pollingTask?.cancel()
+        pollingTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: self.pollingIntervalNanoseconds)
+                guard !Task.isCancelled else { break }
+                _ = self.refresh()
+            }
+        }
     }
 
     public func reloadAliases() {

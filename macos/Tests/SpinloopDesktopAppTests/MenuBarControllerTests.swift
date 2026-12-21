@@ -6,6 +6,7 @@ import XCTest
 final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     private let lock = NSLock()
     private var stopped: [StopRequest] = []
+    private var listCountValue = 0
     var instances: [EngineInstance] = []
     var listError: Error?
     var listDelayNanoseconds: UInt64 = 0
@@ -16,7 +17,16 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
         return stopped
     }
 
+    var listCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return listCountValue
+    }
+
     func listInstances() async throws -> [EngineInstance] {
+        lock.lock()
+        listCountValue += 1
+        lock.unlock()
         if listDelayNanoseconds > 0 {
             try await Task.sleep(nanoseconds: listDelayNanoseconds)
         }
@@ -54,9 +64,19 @@ final class FakeAliasStarter: AliasStarter, @unchecked Sendable {
 
 @MainActor
 final class MenuBarControllerTests: XCTestCase {
-    private func makeController(client: FakeDaemonClient = FakeDaemonClient(), starter: FakeAliasStarter = FakeAliasStarter()) -> (MenuBarController, FakeDaemonClient, FakeAliasStarter, UserDefaults) {
+    private func makeController(
+        client: FakeDaemonClient = FakeDaemonClient(),
+        starter: FakeAliasStarter = FakeAliasStarter(),
+        pollingIntervalNanoseconds: UInt64 = 5_000_000_000
+    ) -> (MenuBarController, FakeDaemonClient, FakeAliasStarter, UserDefaults) {
         let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
-        let controller = MenuBarController(client: client, starter: starter, defaults: defaults, environment: [:])
+        let controller = MenuBarController(
+            client: client,
+            starter: starter,
+            defaults: defaults,
+            environment: [:],
+            pollingIntervalNanoseconds: pollingIntervalNanoseconds
+        )
         return (controller, client, starter, defaults)
     }
 
@@ -75,6 +95,16 @@ final class MenuBarControllerTests: XCTestCase {
         XCTAssertEqual(client.stopRequests.count, 2)
         XCTAssertEqual(client.stopRequests[0].all, true)
         XCTAssertEqual(client.stopRequests[1].instanceId, "instance-1")
+    }
+
+    func testPollingRefreshesPeriodically() async {
+        let client = FakeDaemonClient()
+        let (controller, _, _, _) = makeController(client: client, pollingIntervalNanoseconds: 1_000_000)
+        controller.start()
+        defer { controller.stopPolling() }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        controller.stopPolling()
+        XCTAssertGreaterThanOrEqual(client.listCount, 2)
     }
 
     func testNewerRefreshCancelsSupersededSnapshot() async {

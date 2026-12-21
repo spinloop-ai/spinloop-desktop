@@ -41,7 +41,7 @@ Alias start actions invoke the discovered CLI for the selected alias and never s
 
 ### Presentation and refresh lifecycle
 
-The menu shows connection/state, instance identity, uptime, and available engine/host statistics, followed by alias-based controls and settings/error actions. Refresh tasks are cancelled when the selection or daemon changes, and errors are visible in the menu rather than silently leaving apparently current data. Missing optional values are rendered as “Unavailable”; stale values are labelled and never presented as a fresh reading.
+The menu shows connection/state, instance identity, uptime, and available engine/host statistics, followed by alias-based controls and settings/error actions. A five-second polling task refreshes the daemon. Refresh tasks are cancelled when a newer refresh starts or the app stops, and errors are visible in the menu rather than silently leaving apparently current data. Missing optional values are rendered as “Unavailable”; stale values are labelled and never presented as a fresh reading.
 
 ### Fail-closed stop policy
 

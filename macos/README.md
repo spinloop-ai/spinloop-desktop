@@ -34,7 +34,7 @@ For launchd, supply the environment in the service definition or set the corresp
 
 The app lists instances from `GET /v1/engines`, reads each instance from `GET /v1/engines/{instanceId}`, and reads `GET /v1/engines/{instanceId}/metrics`. The checked-in contract is `Contracts/openapi.yaml`; contract tests and CI use that file, not a path in another repository.
 
-Missing optional values are labelled **Unavailable**, never converted to zero. If a refresh fails, previous values are labelled **Stale data** and the error is shown in the menu. Refresh work is cancelled when a newer refresh starts.
+The app refreshes every five seconds. Missing optional values are labelled **Unavailable**, never converted to zero. If a refresh fails, previous values are labelled **Stale data** and the error is shown in the menu. Refresh work is cancelled when a newer refresh starts.
 
 **Start alias** invokes the discovered CLI directly for that explicit alias with `spinloop serve … --api`; it does not stop or replace another engine. Instance stop sends a non-empty `instanceId` to `POST /v1/stop`. **Stop All Engines…** is a separate destructive action and sends `{ "all": true }` only after the confirmation alert. Empty, blank, or ambiguous requests are rejected without network I/O. Quitting the app does not issue a stop request.
 
