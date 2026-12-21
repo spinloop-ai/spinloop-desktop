@@ -1,0 +1,41 @@
+# Spinloop Desktop for macOS
+
+Spinloop Desktop is an AppKit menu-bar extra for local Spinloop engine instances. It is a separate SwiftPM package; the daemon remains responsible for engine supervision.
+
+## Build and install
+
+From this directory:
+
+```sh
+swift build
+swift test
+./Scripts/package-app.sh
+open .build/release/SpinloopDesktop.app
+```
+
+The packaging script creates a real `.app` bundle with `LSUIElement=true`, so the app appears in the menu bar rather than the Dock. `SpinloopIcon.icns` is a monochrome Spinloop mark; the running status item also sets `NSImage.isTemplate` so AppKit renders it correctly in light and dark appearances.
+
+## Configuration and launchd
+
+The app reads Spinloop's `config.json` read-only and offers the registered aliases in stable order. It does not source a shell profile. For a GUI or launchd launch, configure one or more explicit locations:
+
+- `SPINLOOP_CLI_PATH`: absolute path to the `spinloop` executable.
+- `SPINLOOP_CONFIG_DIR`: Spinloop's config directory, used verbatim.
+- `SPINLOOP_DAEMON_URL`: daemon API URL, defaulting to `http://127.0.0.1:4242`.
+- `SPINLOOP_API_TOKEN`: bearer token for the daemon, when authentication is enabled. It is kept in the process environment and is never written to the app's configuration.
+
+The same CLI and config paths can be selected with **Choose Spinloop CLI…** and **Choose Config Directory…** in the menu. They are stored as ordinary app preferences, not credentials. Without an explicit path, discovery tries `/usr/local/bin/spinloop`, `/opt/homebrew/bin/spinloop`, `/usr/bin/spinloop`, `~/.local/bin/spinloop`, and finally `PATH`.
+
+Configuration resolution follows Spinloop: an explicit app setting wins, then `SPINLOOP_CONFIG_DIR`, then `$XDG_CONFIG_HOME/spinloop`, then `~/.config/spinloop`. A missing `config.json` is an empty alias registry; malformed JSON is shown as an error.
+
+For launchd, supply the environment in the service definition or set the corresponding `defaults` keys (`spinloop.cliPath`, `spinloop.configDirectory`, and `spinloop.daemonURL`) for the app. Do not rely on an interactive shell's `PATH` or exports.
+
+## Status, metrics, and controls
+
+The app lists instances from `GET /v1/engines`, reads each instance from `GET /v1/engines/{instanceId}`, and reads `GET /v1/engines/{instanceId}/metrics`. The checked-in contract is `Contracts/openapi.yaml`; contract tests and CI use that file, not a path in another repository.
+
+Missing optional values are labelled **Unavailable**, never converted to zero. If a refresh fails, previous values are labelled **Stale data** and the error is shown in the menu. Refresh work is cancelled when a newer refresh starts.
+
+**Start alias** invokes the discovered CLI directly for that explicit alias with `spinloop serve … --api`; it does not stop or replace another engine. Instance stop sends a non-empty `instanceId` to `POST /v1/stop`. **Stop All Engines…** is a separate destructive action and sends `{ "all": true }` only after the confirmation alert. Empty, blank, or ambiguous requests are rejected without network I/O. Quitting the app does not issue a stop request.
+
+The app intentionally targets the multi-engine contract only; it does not emulate the retired singular status, metrics, logs, or deploy-config API.
