@@ -8,6 +8,7 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     private var stopped: [StopRequest] = []
     var instances: [EngineInstance] = []
     var listError: Error?
+    var listDelayNanoseconds: UInt64 = 0
 
     var stopRequests: [StopRequest] {
         lock.lock()
@@ -16,6 +17,9 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     }
 
     func listInstances() async throws -> [EngineInstance] {
+        if listDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: listDelayNanoseconds)
+        }
         if let listError { throw listError }
         return instances
     }
@@ -71,6 +75,19 @@ final class MenuBarControllerTests: XCTestCase {
         XCTAssertEqual(client.stopRequests.count, 2)
         XCTAssertEqual(client.stopRequests[0].all, true)
         XCTAssertEqual(client.stopRequests[1].instanceId, "instance-1")
+    }
+
+    func testNewerRefreshCancelsSupersededSnapshot() async {
+        let client = FakeDaemonClient()
+        client.listDelayNanoseconds = 200_000_000
+        client.instances = [EngineInstance(instanceId: "old", state: .running)]
+        let (controller, _, _, _) = makeController(client: client)
+        let first = controller.refresh()
+        client.instances = [EngineInstance(instanceId: "new", state: .running)]
+        let second = controller.refresh()
+        await first.value
+        await second.value
+        XCTAssertEqual(controller.instances.compactMap(\.instanceId), ["new"])
     }
 
     func testRefreshMarksPreviousInstancesStaleOnFailure() async throws {

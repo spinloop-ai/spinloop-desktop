@@ -101,6 +101,20 @@ final class DaemonClientTests: XCTestCase {
         XCTAssertEqual(started.state, .running)
     }
 
+    func testConnectionFailureIsSurfaced() async throws {
+        let transport = FakeTransport { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, transport: transport)
+        do {
+            _ = try await client.listInstances()
+            XCTFail("connection failure was ignored")
+        } catch {
+            XCTAssertTrue(error is URLError)
+        }
+        XCTAssertEqual(transport.requests.count, 1)
+    }
+
     func testAuthenticationAndErrorPayloadAreSurfaced() async throws {
         let transport = FakeTransport { request in self.response(request, status: 401, body: #"{"error":"bad token"}"#) }
         let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, token: "secret", transport: transport)
