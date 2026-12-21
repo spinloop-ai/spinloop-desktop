@@ -72,11 +72,12 @@ public final class MenuBarController: NSObject {
 
     private func startPolling() {
         pollingTask?.cancel()
-        pollingTask = Task { @MainActor in
+        pollingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: self.pollingIntervalNanoseconds)
+                guard let controller = self else { break }
+                try? await Task.sleep(nanoseconds: controller.pollingIntervalNanoseconds)
                 guard !Task.isCancelled else { break }
-                _ = self.refresh()
+                _ = controller.refresh()
             }
         }
     }
