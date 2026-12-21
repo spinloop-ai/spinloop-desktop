@@ -114,8 +114,13 @@ The application SHALL preserve supported credential semantics without silently d
 - **THEN** resolution fails closed, no start request is sent, and neither `serveArgs` nor the error contains the token
 
 #### Scenario: Thrown CLI failure
-- **WHEN** the production CLI exits nonzero after writing credential-bearing stdout or stderr
-- **THEN** the UI error does not contain the credential and no start request is sent
+- **WHEN** the production CLI exits nonzero after writing arbitrary stdout or stderr
+- **THEN** the UI error contains only generic exit or termination context, no raw output, and no start request is sent
+
+#### Scenario: Layered daemon token
+- **WHEN** `SPINLOOP_API_TOKEN` is supplied only by an adjacent `.env` or by Spinloop `ENV`
+- **THEN** the dry run and daemon Authorization use the same layered token without persisting or logging it
+- **AND** an authentication failure is propagated without exposing the token
 
 ### Requirement: Alias source fidelity
 The application SHALL resolve preset paths and environment layers like Spinloop and render flags using each runner's own dialect. The dry run and deploy derivation SHALL use the same source and environment snapshot.
@@ -128,6 +133,11 @@ The application SHALL resolve preset paths and environment layers like Spinloop 
 - **WHEN** process environment, `.env`, and Spinloop `ENV` values differ
 - **THEN** process values win over `.env`, `.env` fills gaps, Spinloop `ENV` overrides both, and the dry run receives those same values
 - **AND** the explicit app configuration directory remains authoritative for `SPINLOOP_CONFIG_DIR` in both paths
+
+#### Scenario: Malformed environment reference
+- **WHEN** an `ENV` instruction or adjacent `.env` value contains a malformed environment reference
+- **THEN** resolution fails with only the instruction or location and no raw value or reference
+- **AND** a malformed `ENV` instruction fails before CLI process execution
 
 #### Scenario: Runner boolean values
 - **WHEN** vLLM or MTPLX configuration contains a value such as `verbose=false`

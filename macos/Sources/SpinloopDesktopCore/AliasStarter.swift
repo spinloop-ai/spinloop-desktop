@@ -32,8 +32,8 @@ public struct DaemonAliasStarter: AliasStarter {
         daemonURL: URL,
         environment: [String: String]
     ) async throws -> StartResponse {
-        let request = try await Task.detached {
-            try await resolver.resolve(
+        let resolution = try await Task.detached {
+            try await resolver.resolveWithEnvironment(
                 alias: alias,
                 cli: cli,
                 configDirectory: configDirectory,
@@ -42,9 +42,9 @@ public struct DaemonAliasStarter: AliasStarter {
         }.value
         let client = URLSessionDaemonClient(
             baseURL: daemonURL,
-            token: environment["SPINLOOP_API_TOKEN"],
+            token: resolution.environment["SPINLOOP_API_TOKEN"],
             transport: transport ?? URLSessionHTTPTransport()
         )
-        return try await client.start(request)
+        return try await client.start(resolution.request)
     }
 }

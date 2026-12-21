@@ -125,7 +125,7 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         do {
             return try decoder.decode(T.self, from: data)
         } catch {
-            throw DaemonClientError.invalidResponse(error.localizedDescription)
+            throw DaemonClientError.invalidResponse(redacted(error.localizedDescription))
         }
     }
 
@@ -160,9 +160,14 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         guard (200..<300).contains(http.statusCode) else {
             let message = (try? decoder.decode(DaemonErrorPayload.self, from: data).error)
                 ?? String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw DaemonClientError.httpStatus(http.statusCode, message)
+            throw DaemonClientError.httpStatus(http.statusCode, redacted(message))
         }
         return data
+    }
+
+    private func redacted(_ message: String) -> String {
+        guard let token, !token.isEmpty else { return message }
+        return message.replacingOccurrences(of: token, with: "[redacted]")
     }
 
     private static func validInstanceID(_ id: String) throws -> String {

@@ -51,3 +51,9 @@
 - [x] 9.2 Sanitise production `ProcessCLIExecutor` failures and resolver-thrown failures so credential-bearing stdout/stderr cannot reach UI errors or logs; test the real throwing process path.
 - [x] 9.3 Load the source and layered environment before dry-run validation, using the same snapshot for derivation and keeping the explicit `SPINLOOP_CONFIG_DIR` consistent; test `.env`-only values and config-directory expansion.
 - [x] 9.4 Use vLLM `max-model-len` for context fallback and filter raw computed context/parallelism flags; test explicit and preset context precedence without duplicate flags.
+
+## 10. Third alias-resolution review fixes
+
+- [x] 10.1 Treat all raw CLI output as potentially sensitive and return only generic exit/termination context from production and resolver failures; test arbitrary secret-only process output.
+- [x] 10.2 Remove raw environment values and references from resolution errors, returning instruction/location-only malformed-reference errors and testing malformed `ENV` and `.env` values.
+- [x] 10.3 Return the layered environment snapshot with alias resolution and use its `SPINLOOP_API_TOKEN` for daemon Authorization; test `.env`-only, `ENV`-only, and authentication-failure behaviour without persisting or logging tokens.

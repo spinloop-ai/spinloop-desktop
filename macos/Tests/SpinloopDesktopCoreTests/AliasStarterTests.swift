@@ -58,6 +58,25 @@ final class AliasStarterTests: XCTestCase {
         return (Data(body.utf8), response)
     }
 
+    private func startWithLayeredResolver(
+        source: URL,
+        executor: StubCLIExecutor,
+        transport: FakeTransport,
+        environment: [String: String] = [:]
+    ) async throws -> StartResponse {
+        let starter = DaemonAliasStarter(
+            resolver: SpinloopAliasResolver(executor: executor),
+            transport: transport
+        )
+        return try await starter.start(
+            alias: Alias(name: "registered", reference: source.path),
+            cli: URL(fileURLWithPath: "/fake/spinloop"),
+            configDirectory: temporaryDirectory.path,
+            daemonURL: URL(string: "http://127.0.0.1:4599")!,
+            environment: environment
+        )
+    }
+
     func testResolvedAliasSendsDeployConfigToConfiguredDaemonURL() async throws {
         let source = try writeSpinloop("""
         PROVIDER llamacpp
@@ -102,6 +121,66 @@ final class AliasStarterTests: XCTestCase {
         XCTAssertTrue(body.serveArgs?.contains("--n-gpu-layers") == true)
     }
 
+    func testDotEnvOnlyTokenAuthenticatesDaemonStart() async throws {
+        let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\n")
+        let dotEnv = source.deletingLastPathComponent().appendingPathComponent(".env")
+        try Data("SPINLOOP_API_TOKEN=dotenv-secret\n".utf8).write(to: dotEnv)
+        let executor = StubCLIExecutor()
+        let transport = FakeTransport { request in
+            self.response(request, body: #"{"instanceId":"engine-dotenv","state":"running"}"#)
+        }
+        let response = try await startWithLayeredResolver(
+            source: source,
+            executor: executor,
+            transport: transport
+        )
+        XCTAssertEqual(response.instanceId, "engine-dotenv")
+        XCTAssertEqual(executor.recordedCalls[0].2["SPINLOOP_API_TOKEN"], "dotenv-secret")
+        XCTAssertEqual(transport.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer dotenv-secret")
+        let configText = String(decoding: try Data(contentsOf: temporaryDirectory.appendingPathComponent("config.json")), as: UTF8.self)
+        XCTAssertFalse(configText.contains("dotenv-secret"))
+    }
+
+    func testENVOnlyTokenAuthenticatesDaemonStart() async throws {
+        let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\nENV SPINLOOP_API_TOKEN=env-secret\n")
+        let executor = StubCLIExecutor()
+        let transport = FakeTransport { request in
+            self.response(request, body: #"{"instanceId":"engine-env","state":"running"}"#)
+        }
+        let response = try await startWithLayeredResolver(
+            source: source,
+            executor: executor,
+            transport: transport
+        )
+        XCTAssertEqual(response.instanceId, "engine-env")
+        XCTAssertEqual(executor.recordedCalls[0].2["SPINLOOP_API_TOKEN"], "env-secret")
+        XCTAssertEqual(transport.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer env-secret")
+    }
+
+    func testLayeredTokenAuthenticationFailureIsPropagatedWithoutLeakingToken() async throws {
+        let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\n")
+        let dotEnv = source.deletingLastPathComponent().appendingPathComponent(".env")
+        try Data("SPINLOOP_API_TOKEN=dotenv-secret\n".utf8).write(to: dotEnv)
+        let executor = StubCLIExecutor()
+        let transport = FakeTransport { request in
+            self.response(request, status: 401, body: #"{"error":"bad token dotenv-secret"}"#)
+        }
+        do {
+            _ = try await startWithLayeredResolver(
+                source: source,
+                executor: executor,
+                transport: transport
+            )
+            XCTFail("authentication failure was reported as success")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("bad token"))
+            XCTAssertTrue(error.localizedDescription.contains("[redacted]"))
+            XCTAssertFalse(error.localizedDescription.contains("dotenv-secret"))
+        }
+        XCTAssertEqual(transport.requests.count, 1)
+        XCTAssertEqual(transport.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer dotenv-secret")
+    }
+
     func testAliasResolutionFailureSendsNoRequest() async throws {
         let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\n")
         try FileManager.default.removeItem(at: temporaryDirectory.appendingPathComponent("config.json"))
@@ -126,7 +205,7 @@ final class AliasStarterTests: XCTestCase {
         XCTAssertTrue(transport.requests.isEmpty)
     }
 
-    func testProcessExitFailureIncludesStderrAndSendsNoRequest() async throws {
+    func testProcessExitFailureIsGenericAndSendsNoRequest() async throws {
         let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\n")
         let cli = temporaryDirectory.appendingPathComponent("spinloop-failing")
         try Data("#!/bin/sh\nprintf 'daemon alias failed' >&2\nexit 7\n".utf8).write(to: cli)
@@ -143,7 +222,8 @@ final class AliasStarterTests: XCTestCase {
             )
             XCTFail("process failure was reported as success")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("daemon alias failed"))
+            XCTAssertTrue(error.localizedDescription.contains("exit status 7"))
+            XCTAssertFalse(error.localizedDescription.contains("daemon alias failed"))
         }
         XCTAssertTrue(transport.requests.isEmpty)
     }

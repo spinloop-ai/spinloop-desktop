@@ -1,9 +1,17 @@
 import Foundation
 
-/// Resolves a registered alias to the complete deploy config required by the
-/// multi-engine daemon. The CLI remains the authority for alias lookup and for
-/// validating the Spinloop/preset; this type turns that validated source into
-/// the runner-neutral StartRequest shape used by `/v1/start`.
+/// The validated deploy request and the exact environment snapshot used to
+/// derive it, including the layered daemon authentication token.
+public struct AliasResolution: Sendable {
+    public let request: StartRequest
+    public let environment: [String: String]
+
+    public init(request: StartRequest, environment: [String: String]) {
+        self.request = request
+        self.environment = environment
+    }
+}
+
 public protocol AliasResolving: Sendable {
     func resolve(
         alias: Alias,
@@ -11,8 +19,38 @@ public protocol AliasResolving: Sendable {
         configDirectory: String,
         environment: [String: String]
     ) async throws -> StartRequest
+
+    func resolveWithEnvironment(
+        alias: Alias,
+        cli: URL,
+        configDirectory: String,
+        environment: [String: String]
+    ) async throws -> AliasResolution
 }
 
+public extension AliasResolving {
+    /// Existing resolvers retain their original API. The production resolver
+    /// overrides this to return the same layered environment used for dry-run.
+    func resolveWithEnvironment(
+        alias: Alias,
+        cli: URL,
+        configDirectory: String,
+        environment: [String: String]
+    ) async throws -> AliasResolution {
+        let request = try await resolve(
+            alias: alias,
+            cli: cli,
+            configDirectory: configDirectory,
+            environment: environment
+        )
+        return AliasResolution(request: request, environment: environment)
+    }
+}
+
+/// Resolves a registered alias to the complete deploy config required by the
+/// multi-engine daemon. The CLI remains the authority for alias lookup and for
+/// validating the Spinloop/preset; this type turns that validated source into
+/// the runner-neutral StartRequest shape used by `/v1/start`.
 public struct SpinloopAliasResolver: AliasResolving {
     private let executor: any CLIExecutor
     private let session: URLSession
@@ -31,6 +69,21 @@ public struct SpinloopAliasResolver: AliasResolving {
         configDirectory: String,
         environment: [String: String]
     ) async throws -> StartRequest {
+        let resolution = try await resolveWithEnvironment(
+            alias: alias,
+            cli: cli,
+            configDirectory: configDirectory,
+            environment: environment
+        )
+        return resolution.request
+    }
+
+    public func resolveWithEnvironment(
+        alias: Alias,
+        cli: URL,
+        configDirectory: String,
+        environment: [String: String]
+    ) async throws -> AliasResolution {
         // Load the source and construct the complete environment before CLI
         // validation. The dry run and deploy derivation must see the same
         // process, .env, ENV, and explicit config-directory values.
@@ -49,26 +102,15 @@ public struct SpinloopAliasResolver: AliasResolving {
                 environment: initial.variables
             )
         } catch {
-            // Production executors sanitise recognisable credential output.
-            // The preloaded context also covers secrets printed without a flag,
-            // and presets whose contents have not been loaded yet.
             if let failure = error as? CLIProcessFailure {
-                if initial.mayContainCredentials || CLIFailureMessage.containsCredentialOutput(failure.output) {
-                    throw DiscoveryError.cliFailed("CLI dry run failed; credential-bearing output was withheld")
-                }
-                throw DiscoveryError.cliFailed(failure.output.isEmpty ? failure.reason : failure.output)
+                throw DiscoveryError.cliFailed("\(failure.reason); CLI output was withheld")
             }
-            if initial.mayContainCredentials || CLIFailureMessage.containsCredentialOutput(error.localizedDescription) {
-                throw DiscoveryError.cliFailed("CLI dry run failed; credential-bearing output was withheld")
-            }
-            throw error
+            // Do not rethrow an executor's message: it may contain arbitrary
+            // stdout/stderr even when no credential key is recognisable.
+            throw DiscoveryError.cliFailed("CLI dry run failed; output was withheld")
         }
         guard result.status == 0 else {
-            let message = result.standardError.isEmpty ? result.standardOutput : result.standardError
-            if initial.mayContainCredentials {
-                throw DiscoveryError.cliFailed("exit status \(result.status); credential-bearing output was withheld")
-            }
-            throw DiscoveryError.cliFailed(CLIFailureMessage.forOutput(message, reason: "exit status \(result.status)"))
+            throw DiscoveryError.cliFailed("exit status \(result.status); CLI output was withheld")
         }
 
         do {
@@ -82,12 +124,13 @@ public struct SpinloopAliasResolver: AliasResolving {
             }
             var selection = initial.selection
             try selection.expandReferences(using: initial.variables)
-            return try await DeployConfigDerivation(
+            let request = try await DeployConfigDerivation(
                 selection: selection,
                 source: initial.source,
                 variables: initial.variables,
                 session: session
             ).makeRequest()
+            return AliasResolution(request: request, environment: initial.variables)
         } catch {
             throw DiscoveryError.aliasResolutionFailed(error.localizedDescription)
         }
@@ -108,10 +151,6 @@ public struct SpinloopAliasResolver: AliasResolving {
             configDirectory: configDirectory
         )
         let selection = try SpinloopSelection.parse(source.text)
-        let credentialParameters: Set<String> = ["api-key", "api-key-file", "hf-token", "hft"]
-        let sourceMayContainCredentials = !selection.preset.isEmpty || selection.parameters.contains {
-            credentialParameters.contains($0.key.trimmingCharacters(in: .whitespaces).lowercased())
-        }
         var variables = environment
         // The explicit app/launchd directory is a machine-local override. Use
         // it for both alias lookup and $SPINLOOP_CONFIG_DIR expansion.
@@ -146,23 +185,18 @@ public struct SpinloopAliasResolver: AliasResolving {
             // Keep the explicit directory authoritative even when an ENV line
             // mentions or attempts to replace SPINLOOP_CONFIG_DIR.
             variables["SPINLOOP_CONFIG_DIR"] = configDirectory
-            variables[item.key] = try EnvironmentReferences.expand(item.value, variables: variables)
+            variables[item.key] = try EnvironmentReferences.expand(
+                item.value,
+                variables: variables,
+                location: "ENV \(item.key)"
+            )
         }
         variables["SPINLOOP_CONFIG_DIR"] = configDirectory
-        let environmentMayContainCredentials = variables.contains { entry in
-            guard !entry.value.isEmpty else { return false }
-            let name = entry.key.uppercased()
-            return ["TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "API_KEY", "HFT"].contains {
-                name.contains($0)
-            }
-        }
-        let mayContainCredentials = sourceMayContainCredentials || environmentMayContainCredentials
         return AliasResolutionContext(
             reference: registered.reference,
             source: source,
             selection: selection,
-            variables: variables,
-            mayContainCredentials: mayContainCredentials
+            variables: variables
         )
     }
 }
@@ -177,7 +211,6 @@ private struct AliasResolutionContext {
     let source: ResolvedSource
     var selection: SpinloopSelection
     let variables: [String: String]
-    let mayContainCredentials: Bool
 }
 
 private struct SourceLoader {
@@ -194,7 +227,7 @@ private struct SourceLoader {
                 components.path += "Spinloop"
             }
             guard let url = components.url else {
-                throw ResolutionFailure.invalid("invalid Spinloop URL \(trimmed)")
+                throw ResolutionFailure.invalid("invalid Spinloop URL")
             }
             return try await load(location: url)
         }
@@ -218,22 +251,22 @@ private struct SourceLoader {
             do {
                 let data = try Data(contentsOf: location)
                 guard let text = String(data: data, encoding: .utf8) else {
-                    throw ResolutionFailure.invalid("Spinloop source is not UTF-8: \(location.path)")
+                    throw ResolutionFailure.invalid("local Spinloop source is not UTF-8")
                 }
                 return ResolvedSource(text: text, location: location)
             } catch let error as ResolutionFailure {
                 throw error
             } catch {
-                throw ResolutionFailure.invalid("cannot read \(location.path): \(error.localizedDescription)")
+                throw ResolutionFailure.invalid("cannot read local Spinloop source")
             }
         }
         let (data, response) = try await session.data(from: location)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw ResolutionFailure.invalid("cannot fetch \(location.absoluteString) (HTTP \(status))")
+            throw ResolutionFailure.invalid("cannot fetch remote Spinloop source (HTTP \(status))")
         }
         guard let text = String(data: data, encoding: .utf8) else {
-            throw ResolutionFailure.invalid("Spinloop source is not UTF-8: \(location.absoluteString)")
+            throw ResolutionFailure.invalid("remote Spinloop source is not UTF-8")
         }
         return ResolvedSource(text: text, location: location)
     }
@@ -272,7 +305,7 @@ private struct SpinloopSelection {
             let upper = ["BASE-URL": "BASEURL", "BASE_URL": "BASEURL", "URL": "BASEURL"][rawKeyword] ?? rawKeyword
             let allowed = ["PROVIDER", "MODEL", "ALIAS", "CONTEXT", "OUTPUT", "PARALLEL", "BASEURL", "PRESET", "PARAM", "ENV"]
             guard allowed.contains(upper) else {
-                throw ResolutionFailure.invalid("line \(index + 1): unknown Spinloop keyword \(keyword)")
+                throw ResolutionFailure.invalid("line \(index + 1): unknown Spinloop keyword")
             }
             if upper == "PARAM" || upper == "ENV" {
                 guard let remainder = remainder(after: keyword, in: text) else {
@@ -321,14 +354,21 @@ private struct SpinloopSelection {
     }
 
     mutating func expandReferences(using variables: [String: String]) throws {
-        provider = try EnvironmentReferences.expand(provider, variables: variables)
-        model = try EnvironmentReferences.expand(model, variables: variables)
-        alias = try EnvironmentReferences.expand(alias, variables: variables)
-        context = try EnvironmentReferences.expand(context, variables: variables)
-        parallel = try EnvironmentReferences.expand(parallel, variables: variables)
-        preset = try EnvironmentReferences.expand(preset, variables: variables)
-        baseURL = try EnvironmentReferences.expand(baseURL, variables: variables)
-        parameters = try parameters.map { ( $0.key, try EnvironmentReferences.expand($0.value, variables: variables) ) }
+        provider = try EnvironmentReferences.expand(provider, variables: variables, location: "PROVIDER")
+        model = try EnvironmentReferences.expand(model, variables: variables, location: "MODEL")
+        alias = try EnvironmentReferences.expand(alias, variables: variables, location: "ALIAS")
+        context = try EnvironmentReferences.expand(context, variables: variables, location: "CONTEXT")
+        parallel = try EnvironmentReferences.expand(parallel, variables: variables, location: "PARALLEL")
+        preset = try EnvironmentReferences.expand(preset, variables: variables, location: "PRESET")
+        baseURL = try EnvironmentReferences.expand(baseURL, variables: variables, location: "BASEURL")
+        parameters = try parameters.map { parameter in
+            let value = try EnvironmentReferences.expand(
+                parameter.value,
+                variables: variables,
+                location: "PARAM \(parameter.key)"
+            )
+            return (key: parameter.key, value: value)
+        }
     }
 
     private static func stripComment(_ text: String) -> String {
@@ -348,7 +388,7 @@ private struct SpinloopSelection {
 }
 
 private enum EnvironmentReferences {
-    static func expand(_ value: String, variables: [String: String]) throws -> String {
+    static func expand(_ value: String, variables: [String: String], location: String = "value") throws -> String {
         let characters = Array(value)
         var output = ""
         var index = 0
@@ -365,7 +405,7 @@ private enum EnvironmentReferences {
             }
             if index + 1 < characters.count, characters[index + 1] == "{" {
                 guard let close = characters[index...].firstIndex(of: "}") else {
-                    throw ResolutionFailure.invalid("unterminated environment reference in \(value)")
+                    throw ResolutionFailure.invalid("unterminated environment reference in \(location)")
                 }
                 let inner = String(characters[(index + 2)..<close])
                 let parts = inner.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
@@ -373,7 +413,7 @@ private enum EnvironmentReferences {
                 let fallback: String
                 if parts.count == 2 {
                     guard parts[1].hasPrefix("-") else {
-                        throw ResolutionFailure.invalid("unsupported environment reference ${\(inner)}")
+                        throw ResolutionFailure.invalid("unsupported environment reference in \(location)")
                     }
                     name = parts[0]
                     fallback = String(parts[1].dropFirst())
@@ -382,7 +422,7 @@ private enum EnvironmentReferences {
                     fallback = ""
                 }
                 guard isValidName(name) else {
-                    throw ResolutionFailure.invalid("invalid environment reference ${\(inner)}")
+                    throw ResolutionFailure.invalid("invalid environment reference in \(location)")
                 }
                 if let variable = variables[name], !variable.isEmpty {
                     output += variable
@@ -437,7 +477,7 @@ private struct PresetDocument {
             guard !text.isEmpty else { continue }
             if text.hasPrefix("[") {
                 guard text.hasSuffix("]") else {
-                    throw ResolutionFailure.invalid("malformed preset section header \(text)")
+                    throw ResolutionFailure.invalid("malformed preset section header")
                 }
                 let name = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
                 guard !name.isEmpty else { throw ResolutionFailure.invalid("preset has an empty section name") }
@@ -450,7 +490,7 @@ private struct PresetDocument {
                 continue
             }
             guard let separator = text.firstIndex(where: { $0 == "=" || $0 == ":" }) else {
-                throw ResolutionFailure.invalid("expected preset key = value, got \(text)")
+                throw ResolutionFailure.invalid("expected preset key = value in preset")
             }
             let key = String(text[..<separator]).trimmingCharacters(in: .whitespaces)
             let value = String(text[text.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
@@ -474,7 +514,7 @@ private struct PresetDocument {
         if alias.isEmpty {
             throw ResolutionFailure.invalid("preset defines \(sections.count) models; set ALIAS to choose one")
         }
-        throw ResolutionFailure.invalid("preset has no [\(alias)] section")
+        throw ResolutionFailure.invalid("preset has no matching model section; set ALIAS to a defined section")
     }
 
     private static func stripComment(_ text: String) -> String {
@@ -497,7 +537,7 @@ private struct DeployConfigDerivation {
         switch selection.provider {
         case "llamacpp", "vllm", "mtplx": runner = selection.provider
         default:
-            throw ResolutionFailure.invalid("PROVIDER \(selection.provider) is not supported by the daemon deploy config")
+            throw ResolutionFailure.invalid("PROVIDER is not supported by the daemon deploy config")
         }
 
         var global: [PresetParameter] = []
@@ -523,7 +563,7 @@ private struct DeployConfigDerivation {
             model = presetValue(key, layers: [global, section], runner: runner)
         }
         guard !model.isEmpty else {
-            throw ResolutionFailure.invalid("nothing to deploy: set MODEL or a model PARAM in \(source.location.path)")
+            throw ResolutionFailure.invalid("nothing to deploy: set MODEL or a model PARAM in the Spinloop source")
         }
         let modelParts = model.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
         let modelID = modelParts[0]
@@ -576,12 +616,19 @@ private struct DeployConfigDerivation {
     }
 
     private func expand(_ parameter: PresetParameter) throws -> PresetParameter {
-        PresetParameter(key: parameter.key, value: try EnvironmentReferences.expand(parameter.value, variables: variables))
+        PresetParameter(
+            key: parameter.key,
+            value: try EnvironmentReferences.expand(
+                parameter.value,
+                variables: variables,
+                location: "preset parameter \(parameter.key)"
+            )
+        )
     }
 
     private func presetLocation(_ value: String, source: ResolvedSource) throws -> URL {
         if let components = URLComponents(string: value), let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-            guard let url = components.url else { throw ResolutionFailure.invalid("invalid preset URL \(value)") }
+            guard let url = components.url else { throw ResolutionFailure.invalid("invalid preset URL") }
             return url
         }
         if (value as NSString).isAbsolutePath {
@@ -591,7 +638,7 @@ private struct DeployConfigDerivation {
             return source.location.deletingLastPathComponent().appendingPathComponent(value)
         }
         guard let url = URL(string: value, relativeTo: source.location)?.absoluteURL else {
-            throw ResolutionFailure.invalid("invalid preset reference \(value)")
+            throw ResolutionFailure.invalid("invalid preset reference")
         }
         return url
     }
@@ -775,14 +822,14 @@ private struct DeployConfigDerivation {
             }
         }
         guard let number = Double(text), number * multiplier >= 1 else {
-            throw ResolutionFailure.invalid("invalid context size \(value)")
+            throw ResolutionFailure.invalid("invalid CONTEXT size; expected a positive size such as 32k")
         }
         return Int(number * multiplier)
     }
 
     private static func parseParallel(_ value: String) throws -> Int {
         guard let count = Int(value.trimmingCharacters(in: .whitespaces)), count > 0 else {
-            throw ResolutionFailure.invalid("invalid PARALLEL \(value): must be a positive integer")
+            throw ResolutionFailure.invalid("invalid PARALLEL; expected a positive integer")
         }
         return count
     }
@@ -790,7 +837,7 @@ private struct DeployConfigDerivation {
     private static func bindParameters(_ raw: String) throws -> [PresetParameter] {
         let value = raw.contains("://") ? raw : "http://\(raw)"
         guard let components = URLComponents(string: value), let host = components.host else {
-            throw ResolutionFailure.invalid("invalid BASEURL \(raw)")
+            throw ResolutionFailure.invalid("invalid BASEURL; expected a URL with a host")
         }
         var result = [PresetParameter(key: "host", value: host)]
         if let port = components.port { result.append(PresetParameter(key: "port", value: String(port))) }

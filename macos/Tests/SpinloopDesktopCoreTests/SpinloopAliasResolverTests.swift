@@ -214,6 +214,29 @@ final class SpinloopAliasResolverTests: XCTestCase {
         XCTAssertFalse(caught?.localizedDescription.contains("production-secret-placeholder") == true)
     }
 
+    func testArbitrarySecretOnlyProcessOutputIsNotExposed() async throws {
+        let source = try writeSource("PROVIDER llamacpp\nMODEL org/model\n")
+        let cli = temporaryDirectory.appendingPathComponent("spinloop-arbitrary-secret-failure")
+        let script = "#!/bin/sh\nprintf '%s\\n' 'azure-secret-placeholder' >&2\nexit 7\n"
+        try Data(script.utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        var caught: Error?
+        do {
+            _ = try await SpinloopAliasResolver().resolve(
+                alias: Alias(name: "registered", reference: source.path),
+                cli: cli,
+                configDirectory: temporaryDirectory.path,
+                environment: ["PATH": "/bin:/usr/bin", "AZURE_STORAGE_KEY": "azure-secret-placeholder"]
+            )
+        } catch {
+            caught = error
+        }
+        XCTAssertTrue(caught != nil)
+        XCTAssertTrue(caught?.localizedDescription.contains("exit status 7") == true)
+        XCTAssertTrue(caught?.localizedDescription.contains("withheld") == true)
+        XCTAssertFalse(caught?.localizedDescription.contains("azure-secret-placeholder") == true)
+    }
+
     func testAbsolutePresetPathIsUsedAbsolutely() async throws {
         let sourceDirectory = temporaryDirectory.appendingPathComponent("nested-source")
         let preset = temporaryDirectory.appendingPathComponent("shared-absolute.ini")
@@ -254,6 +277,51 @@ final class SpinloopAliasResolverTests: XCTestCase {
         XCTAssertEqual(request.quant, "Q8_0")
         XCTAssertEqual(request.contextSize, 64_000)
         XCTAssertEqual(request.serveArgs, ["--n-gpu-layers", "9"])
+    }
+
+    func testMalformedENVErrorsDoNotExposeValuesOrRunCLI() async throws {
+        let malformedValues = [
+            "secret-placeholder${UNTERMINATED",
+            "secret-placeholder${HF_TOKEN:+x}",
+            "secret-placeholder${1BAD}"
+        ]
+        for malformed in malformedValues {
+            let source = try writeSource("PROVIDER llamacpp\nMODEL org/model\nENV HF_TOKEN=\(malformed)\n")
+            let executor = RecordingResolverCLIExecutor()
+            var caught: Error?
+            do {
+                _ = try await SpinloopAliasResolver(executor: executor).resolve(
+                    alias: Alias(name: "registered", reference: source.path),
+                    cli: URL(fileURLWithPath: "/fake/spinloop"),
+                    configDirectory: temporaryDirectory.path,
+                    environment: [:]
+                )
+            } catch {
+                caught = error
+            }
+            XCTAssertTrue(caught != nil)
+            XCTAssertTrue(caught?.localizedDescription.contains("ENV HF_TOKEN") == true)
+            XCTAssertFalse(caught?.localizedDescription.contains("secret-placeholder") == true)
+            XCTAssertFalse(caught?.localizedDescription.contains(malformed) == true)
+            XCTAssertTrue(executor.recordedEnvironments.isEmpty, "malformed ENV reached process execution")
+        }
+    }
+
+    func testMalformedDotEnvValueErrorDoesNotExposeValue() async throws {
+        let source = try writeSource("PROVIDER llamacpp\nMODEL $MODEL_REF\n")
+        let malformed = "secret-placeholder${UNTERMINATED"
+        let dotEnv = source.deletingLastPathComponent().appendingPathComponent(".env")
+        try Data("MODEL_REF=\(malformed)\n".utf8).write(to: dotEnv)
+        var caught: Error?
+        do {
+            _ = try await resolve(source)
+        } catch {
+            caught = error
+        }
+        XCTAssertTrue(caught != nil)
+        XCTAssertTrue(caught?.localizedDescription.contains("MODEL") == true)
+        XCTAssertFalse(caught?.localizedDescription.contains("secret-placeholder") == true)
+        XCTAssertFalse(caught?.localizedDescription.contains(malformed) == true)
     }
 
     func testDryRunUsesLayeredEnvironmentAndExplicitConfigDirectory() async throws {
