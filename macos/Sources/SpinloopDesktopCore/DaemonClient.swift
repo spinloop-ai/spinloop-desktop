@@ -95,11 +95,11 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         // ambiguous request.
         let checked: StopRequest
         if request.all == true {
-            guard request.allConfirmed else {
-                throw StopPolicyError.confirmationRequired
-            }
             guard request.instanceId == nil else {
                 throw StopPolicyError.ambiguousTarget
+            }
+            guard request.allConfirmed else {
+                throw StopPolicyError.confirmationRequired
             }
             checked = try StopRequest(all: true, confirmed: true)
         } else {
