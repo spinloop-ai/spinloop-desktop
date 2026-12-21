@@ -55,5 +55,5 @@
 ## 10. Third alias-resolution review fixes
 
 - [x] 10.1 Treat all raw CLI output as potentially sensitive and return only generic exit/termination context from production and resolver failures; test arbitrary secret-only process output.
-- [x] 10.2 Remove raw environment values and references from resolution errors, returning instruction/location-only malformed-reference errors and testing malformed `ENV` and `.env` values.
+- [x] 10.2 Remove raw environment values and references from resolution errors, returning instruction/location-only malformed-reference errors and testing malformed `ENV` instructions and `.env`-derived validation failures.
 - [x] 10.3 Return the layered environment snapshot with alias resolution and use its `SPINLOOP_API_TOKEN` for daemon Authorization; test `.env`-only, `ENV`-only, and authentication-failure behaviour without persisting or logging tokens.

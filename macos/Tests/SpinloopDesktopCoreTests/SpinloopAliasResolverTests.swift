@@ -307,11 +307,11 @@ final class SpinloopAliasResolverTests: XCTestCase {
         }
     }
 
-    func testMalformedDotEnvValueErrorDoesNotExposeValue() async throws {
-        let source = try writeSource("PROVIDER llamacpp\nMODEL $MODEL_REF\n")
-        let malformed = "secret-placeholder${UNTERMINATED"
+    func testDotEnvDerivedValueErrorDoesNotExposeValue() async throws {
+        let source = try writeSource("PROVIDER llamacpp\nMODEL org/model\nCONTEXT $CONTEXT_REF\n")
+        let rawValue = "secret-placeholder${UNTERMINATED"
         let dotEnv = source.deletingLastPathComponent().appendingPathComponent(".env")
-        try Data("MODEL_REF=\(malformed)\n".utf8).write(to: dotEnv)
+        try Data("CONTEXT_REF=\(rawValue)\n".utf8).write(to: dotEnv)
         var caught: Error?
         do {
             _ = try await resolve(source)
@@ -319,9 +319,9 @@ final class SpinloopAliasResolverTests: XCTestCase {
             caught = error
         }
         XCTAssertTrue(caught != nil)
-        XCTAssertTrue(caught?.localizedDescription.contains("MODEL") == true)
+        XCTAssertTrue(caught?.localizedDescription.contains("CONTEXT") == true)
         XCTAssertFalse(caught?.localizedDescription.contains("secret-placeholder") == true)
-        XCTAssertFalse(caught?.localizedDescription.contains(malformed) == true)
+        XCTAssertFalse(caught?.localizedDescription.contains(rawValue) == true)
     }
 
     func testDryRunUsesLayeredEnvironmentAndExplicitConfigDirectory() async throws {

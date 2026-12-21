@@ -135,9 +135,13 @@ The application SHALL resolve preset paths and environment layers like Spinloop 
 - **AND** the explicit app configuration directory remains authoritative for `SPINLOOP_CONFIG_DIR` in both paths
 
 #### Scenario: Malformed environment reference
-- **WHEN** an `ENV` instruction or adjacent `.env` value contains a malformed environment reference
+- **WHEN** an `ENV` instruction or Spinloop scalar contains a malformed environment reference
 - **THEN** resolution fails with only the instruction or location and no raw value or reference
 - **AND** a malformed `ENV` instruction fails before CLI process execution
+
+#### Scenario: Dotenv-derived validation failure
+- **WHEN** an adjacent `.env` supplies a raw value that later fails field validation
+- **THEN** the error identifies the field without exposing the raw value or any reference-like text
 
 #### Scenario: Runner boolean values
 - **WHEN** vLLM or MTPLX configuration contains a value such as `verbose=false`
