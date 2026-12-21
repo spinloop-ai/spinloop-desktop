@@ -103,11 +103,24 @@ Start actions SHALL use the discovered CLI and an explicit machine-local alias, 
 - **THEN** the application reports the error and does not report a successful start
 
 ### Requirement: Credential-safe alias resolution
-Credentials SHALL follow one fail-closed policy across process, `.env`, `ENV`, preset, and `PARAM` layers. Supported literal engine API keys SHALL map to `engineApiKey`, key-file paths SHALL be preserved, and `SPINLOOP_API_TOKEN` SHALL be used only for daemon Authorization. Unsupported credentials SHALL fail before CLI, preset fetching, or daemon I/O and SHALL NOT appear in requests, errors, or logs.
+Credentials SHALL follow one fail-closed policy across process, `.env`, `ENV`, preset, and `PARAM` layers. Credential spellings SHALL be canonicalised before validation and rendering. Supported engine API keys SHALL map to `engineApiKey`, key-file paths SHALL be preserved, and `SPINLOOP_API_TOKEN` SHALL be restricted to daemon Authorization. Preset-independent credential failures SHALL occur before preset fetching, CLI, or daemon I/O.
 
 #### Scenario: Engine API key
 - **WHEN** a supported alias configuration contains a literal engine `api-key` in a preset or `PARAM`
 - **THEN** the start request carries that value in `engineApiKey` and does not duplicate it in `serveArgs`
+
+#### Scenario: Normalized API-key spellings
+- **WHEN** a preset or `PARAM` uses `api-key`, `api_key`, `apiKey`, or `apikey`
+- **THEN** the spelling is canonicalised before policy validation and rendering, a supported key is carried only in `engineApiKey`, and no secret or raw API-key flag appears in `serveArgs`
+- **AND** the same spellings in `.env` or `ENV` fail closed without a daemon request
+
+#### Scenario: Daemon token reference outside Authorization
+- **WHEN** `MODEL`, `PARAM`, `PRESET`, another deployment field, or a non-authorization `ENV` value references `SPINLOOP_API_TOKEN`, directly or through another variable
+- **THEN** resolution fails before CLI, preset fetching, or daemon I/O and never places the token in deployment fields, URLs, arguments, errors, or logs
+
+#### Scenario: Preset-independent credential preflight
+- **WHEN** a Spinloop names a remote preset and has an invalid `PARAM` credential, including `hft` or a runner-unsupported API key
+- **THEN** validation fails before any preset request, CLI execution, or daemon request
 
 #### Scenario: Hugging Face token in any layer
 - **WHEN** an alias configuration for any supported runner contains `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `hf-token`, or `hft` in process environment, `.env`, `ENV`, a preset, or `PARAM`
@@ -144,6 +157,10 @@ The application SHALL resolve daemon authentication at request time using the se
 #### Scenario: Ambiguous alias tokens
 - **WHEN** multiple aliases resolve to different daemon tokens and no alias is selected
 - **THEN** the client fails with a non-sensitive ambiguity error and sends no unauthenticated request
+
+#### Scenario: Invalid token-provider layers
+- **WHEN** the token provider encounters `.env` `HF_TOKEN`, `ENV` `hft`, or another invalid credential layer
+- **THEN** the same unified policy fails before list, metrics, or stop sends a daemon request
 
 ### Requirement: Alias source fidelity
 Spinloop preset paths, environment layers, and runner dialects SHALL be preserved. Dry-run and derivation SHALL use identical preloaded source, preset, and environment content; the CLI SHALL receive the explicit resolved source path or URL. Registration and referenced content SHALL be rechecked after validation, with changes failing closed and no secret-bearing snapshot persisted.

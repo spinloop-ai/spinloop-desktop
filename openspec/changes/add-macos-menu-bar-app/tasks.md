@@ -64,3 +64,10 @@
 - [x] 11.2 Invoke dry-run with the explicit resolved source path/URL, preload source/preset content for derivation, and verify registration/source/preset/`.env` remain unchanged; cover cwd-relative aliases and production-path source/preset mutation tests without persisting secrets.
 - [x] 11.3 Withhold daemon non-2xx bodies, transport diagnostics, and decoder details from localized errors; add daemon-echo and UI-menu disclosure tests.
 - [x] 11.4 Use request-time layered token resolution for start, list, metrics, and stop, including the long-lived controller client; cover `.env`-only and `ENV`-only tokens, selected aliases, ambiguity, and non-persistence. Update OpenSpec and user documentation without archiving the change.
+
+## 12. Unified credential policy review fixes
+
+- [x] 12.1 Canonicalise hyphen, underscore, camelCase, and compact API-key spellings before policy validation, layer merging, and flag rendering; test PARAM, preset, `.env`, and `ENV` layers without secret disclosure in `serveArgs`.
+- [x] 12.2 Restrict `SPINLOOP_API_TOKEN` to daemon Authorization at every expansion boundary, rejecting direct and indirect deployment references in scalars, `PARAM`, presets, URLs, and non-authorization `ENV` values.
+- [x] 12.3 Run all preset-independent credential and runner checks before preset loading or network I/O; prove remote presets are not requested for invalid `PARAM` credentials.
+- [x] 12.4 Apply the unified policy to token-provider resolution, including invalid `.env`/`ENV` layers and process-only environments; verify no daemon request is sent and update OpenSpec/docs without archiving.

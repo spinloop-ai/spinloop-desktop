@@ -166,13 +166,28 @@ public struct SpinloopAliasResolver: AliasResolving {
         configDirectory: String,
         environment: [String: String]
     ) async throws -> [String: String] {
-        let context = try await loadContext(
-            alias: alias,
-            configDirectory: configDirectory,
-            environment: environment,
-            includePreset: false
-        )
-        return context.variables
+        do {
+            let context = try await loadContext(
+                alias: alias,
+                configDirectory: configDirectory,
+                environment: environment,
+                includePreset: false
+            )
+            // The token provider must not bypass the policy used by alias start.
+            // No preset is fetched on this path, but every independent layer is
+            // checked before the caller can make a daemon request.
+            try CredentialPolicy.validateEnvironment(context: context)
+            try CredentialPolicy.validateDeploymentIndependent(context: context)
+            return context.variables
+        } catch {
+            throw Self.resolutionError(error)
+        }
+    }
+
+    /// Validates a process-only environment for clients that have no alias from
+    /// which to load `.env` or `ENV` layers.
+    public func validateProcessEnvironment(_ environment: [String: String]) throws {
+        try CredentialPolicy.validateEnvironmentLayer(environment)
     }
 
     private static func resolutionError(_ error: Error) -> DiscoveryError {
@@ -267,23 +282,25 @@ public struct SpinloopAliasResolver: AliasResolving {
             // Keep the explicit directory authoritative even when an ENV line
             // mentions or attempts to replace SPINLOOP_CONFIG_DIR.
             variables["SPINLOOP_CONFIG_DIR"] = configDirectory
-            variables[item.key] = try EnvironmentReferences.expand(
+            variables[item.key] = try CredentialPolicy.expand(
                 item.value,
                 variables: variables,
-                location: CredentialPolicy.environmentLocation(item.key)
+                location: CredentialPolicy.environmentLocation(item.key),
+                daemonAuthorization: item.key == CredentialPolicy.daemonToken
             )
         }
         variables["SPINLOOP_CONFIG_DIR"] = configDirectory
 
         var expandedSelection = selection
+        try expandedSelection.expandReferences(using: variables)
         var presetSnapshot: ResolvedSource?
         if includePreset {
-            // Reject environment credentials before fetching a remote preset or
-            // starting any other deployment-related I/O.
+            // Reject every preset-independent credential and token-reference
+            // problem before resolving or fetching a preset.
             let preliminary = AliasResolutionContext(
                 reference: registered.reference,
                 source: source,
-                selection: selection,
+                selection: expandedSelection,
                 variables: variables,
                 processEnvironment: environment,
                 dotEnvValues: dotEnvValues,
@@ -291,7 +308,7 @@ public struct SpinloopAliasResolver: AliasResolving {
                 preset: nil
             )
             try CredentialPolicy.validateEnvironment(context: preliminary)
-            try expandedSelection.expandReferences(using: variables)
+            try CredentialPolicy.validateDeploymentIndependent(context: preliminary)
             let derivation = DeployConfigDerivation(
                 selection: expandedSelection,
                 source: source,
@@ -484,15 +501,15 @@ private struct SpinloopSelection {
     }
 
     mutating func expandReferences(using variables: [String: String]) throws {
-        provider = try EnvironmentReferences.expand(provider, variables: variables, location: "PROVIDER")
-        model = try EnvironmentReferences.expand(model, variables: variables, location: "MODEL")
-        alias = try EnvironmentReferences.expand(alias, variables: variables, location: "ALIAS")
-        context = try EnvironmentReferences.expand(context, variables: variables, location: "CONTEXT")
-        parallel = try EnvironmentReferences.expand(parallel, variables: variables, location: "PARALLEL")
-        preset = try EnvironmentReferences.expand(preset, variables: variables, location: "PRESET")
-        baseURL = try EnvironmentReferences.expand(baseURL, variables: variables, location: "BASEURL")
+        provider = try CredentialPolicy.expand(provider, variables: variables, location: "PROVIDER")
+        model = try CredentialPolicy.expand(model, variables: variables, location: "MODEL")
+        alias = try CredentialPolicy.expand(alias, variables: variables, location: "ALIAS")
+        context = try CredentialPolicy.expand(context, variables: variables, location: "CONTEXT")
+        parallel = try CredentialPolicy.expand(parallel, variables: variables, location: "PARALLEL")
+        preset = try CredentialPolicy.expand(preset, variables: variables, location: "PRESET")
+        baseURL = try CredentialPolicy.expand(baseURL, variables: variables, location: "BASEURL")
         parameters = try parameters.map { parameter in
-            let value = try EnvironmentReferences.expand(
+            let value = try CredentialPolicy.expand(
                 parameter.value,
                 variables: variables,
                 location: "PARAM"
@@ -518,7 +535,12 @@ private struct SpinloopSelection {
 }
 
 private enum EnvironmentReferences {
-    static func expand(_ value: String, variables: [String: String], location: String = "value") throws -> String {
+    static func expand(
+        _ value: String,
+        variables: [String: String],
+        location: String = "value",
+        forbiddenVariables: Set<String> = []
+    ) throws -> String {
         let characters = Array(value)
         var output = ""
         var index = 0
@@ -554,6 +576,9 @@ private enum EnvironmentReferences {
                 guard isValidName(name) else {
                     throw ResolutionFailure.invalid("invalid environment reference in \(location)")
                 }
+                if forbiddenVariables.contains(name) {
+                    throw ResolutionFailure.invalid("daemon Authorization token cannot be used in \(location)")
+                }
                 if let variable = variables[name], !variable.isEmpty {
                     output += variable
                 } else {
@@ -565,7 +590,11 @@ private enum EnvironmentReferences {
             if index + 1 < characters.count, isNameStart(characters[index + 1]) {
                 var end = index + 1
                 while end < characters.count, isNameCharacter(characters[end]) { end += 1 }
-                output += variables[String(characters[(index + 1)..<end])] ?? ""
+                let name = String(characters[(index + 1)..<end])
+                if forbiddenVariables.contains(name) {
+                    throw ResolutionFailure.invalid("daemon Authorization token cannot be used in \(location)")
+                }
+                output += variables[name] ?? ""
                 index = end
                 continue
             }
@@ -664,13 +693,81 @@ private struct PresetDocument {
 private enum CredentialPolicy {
     static let daemonToken = "SPINLOOP_API_TOKEN"
 
+    enum ParameterCredential {
+        case engineAPIKey
+        case engineAPIKeyFile
+        case huggingFace
+        case unsupported
+    }
+
+    /// The single expansion boundary for deployment values. Daemon
+    /// Authorization is the only context in which SPINLOOP_API_TOKEN may be
+    /// referenced; all other expansion rejects direct and indirect references.
+    static func expand(
+        _ value: String,
+        variables: [String: String],
+        location: String,
+        daemonAuthorization: Bool = false
+    ) throws -> String {
+        let expanded = try EnvironmentReferences.expand(
+            value,
+            variables: variables,
+            location: location,
+            forbiddenVariables: daemonAuthorization ? [] : [daemonToken]
+        )
+        if !daemonAuthorization {
+            try validateNoDaemonTokenReferences(expanded, location: location)
+        }
+        return expanded
+    }
+
+    static func validateNoDaemonTokenReferences(_ value: String, location: String) throws {
+        let characters = Array(value)
+        var index = 0
+        while index < characters.count {
+            guard characters[index] == "$" else {
+                index += 1
+                continue
+            }
+            if index + 1 < characters.count, characters[index + 1] == "{" {
+                guard let close = characters[index...].firstIndex(of: "}") else {
+                    index += 1
+                    continue
+                }
+                let inner = String(characters[(index + 2)..<close])
+                let name = inner.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)[0]
+                if name == daemonToken {
+                    throw daemonTokenReferenceError(location: location)
+                }
+                index = close + 1
+                continue
+            }
+            if index + 1 < characters.count, isNameStart(characters[index + 1]) {
+                var end = index + 1
+                while end < characters.count, isNameCharacter(characters[end]) { end += 1 }
+                let name = String(characters[(index + 1)..<end])
+                if name == daemonToken {
+                    throw daemonTokenReferenceError(location: location)
+                }
+                index = end
+                continue
+            }
+            // Do not skip $$: an escaped reference can be produced by an
+            // earlier expansion and is still unsafe in a deployment field.
+            index += 1
+        }
+    }
+
+    static func validateEnvironmentLayer(_ layer: [String: String]) throws {
+        try validateLayer(layer)
+    }
+
     static func validateEnvironment(context: AliasResolutionContext) throws {
         try validateLayer(context.processEnvironment)
         try validateLayer(context.dotEnvValues)
         for item in context.selection.environment {
-            // An explicitly named HF/engine credential is rejected even when an
-            // ENV instruction tries to clear it. This also prevents a secret in
-            // a lower layer from being hidden by a later empty override.
+            // Explicit credential names fail even when an ENV instruction tries
+            // to clear them, preventing a lower-layer secret being hidden.
             if isHuggingFaceCredential(item.key) || isEngineEnvironmentCredential(item.key) {
                 try rejectEnvironmentCredential(item.key)
             }
@@ -678,22 +775,119 @@ private enum CredentialPolicy {
         }
     }
 
-    static func validateParameter(_ parameter: PresetParameter) throws {
-        let name = normalized(parameter.key)
-        if isHuggingFaceCredential(name) {
+    /// Validates everything that does not require reading a preset. This runs
+    /// before presetLocation/loading and before the token provider returns any
+    /// environment to a daemon client.
+    static func validateDeploymentIndependent(context: AliasResolutionContext) throws {
+        var hasAPIKey = false
+        var hasAPIKeyFile = false
+        for parameter in context.selection.parameters {
+            let presetParameter = PresetParameter(key: parameter.key, value: parameter.value)
+            let credential = try validateParameterForRunner(presetParameter, runner: context.selection.provider)
+            if credential == .engineAPIKey { hasAPIKey = true }
+            if credential == .engineAPIKeyFile { hasAPIKeyFile = true }
+            try validateNoDaemonTokenReferences(parameter.value, location: "PARAM")
+        }
+        try validateCredentialConflict(hasAPIKey: hasAPIKey, hasAPIKeyFile: hasAPIKeyFile)
+        for (value, location) in [
+            (context.selection.provider, "PROVIDER"),
+            (context.selection.model, "MODEL"),
+            (context.selection.alias, "ALIAS"),
+            (context.selection.context, "CONTEXT"),
+            (context.selection.parallel, "PARALLEL"),
+            (context.selection.preset, "PRESET"),
+            (context.selection.baseURL, "BASEURL")
+        ] {
+            try validateNoDaemonTokenReferences(value, location: location)
+        }
+        try validateURLCredentials(context.selection.baseURL, assumeScheme: true, location: "BASEURL")
+        try validateURLCredentials(context.selection.preset, assumeScheme: false, location: "PRESET")
+    }
+
+    @discardableResult
+    static func validateParameter(_ parameter: PresetParameter) throws -> ParameterCredential? {
+        let credential = classifyParameter(parameter.key)
+        switch credential {
+        case .huggingFace:
             throw huggingFaceError()
-        }
-        // These are the two parameter forms handled by
-        // flagsPreservingCredentials. Every other credential-named parameter is
-        // unsupported rather than being rendered as a raw engine argument.
-        if ["API_KEY", "APIKEY", "API_KEY_FILE", "APIKEYFILE"].contains(name) {
-            return
-        }
-        if isCredentialName(name) {
+        case .unsupported:
             throw ResolutionFailure.invalid(
                 "credential parameter cannot be represented safely for daemon deployment; use a supported engine api-key parameter"
             )
+        case .engineAPIKey, .engineAPIKeyFile, nil:
+            break
         }
+        return credential
+    }
+
+    @discardableResult
+    static func validateParameterForRunner(_ parameter: PresetParameter, runner: String) throws -> ParameterCredential? {
+        let credential = try validateParameter(parameter)
+        let value = parameter.value.trimmingCharacters(in: .whitespaces)
+        switch credential {
+        case .engineAPIKey:
+            guard !value.isEmpty else {
+                throw ResolutionFailure.invalid("api-key has no value; provide a key through the daemon's supported credential mechanism")
+            }
+            guard supportsDaemonKeyFile(runner) else {
+                throw ResolutionFailure.invalid("api-key cannot be represented safely for runner \(runnerDescription(runner)); use a runner with daemon key-file support")
+            }
+        case .engineAPIKeyFile:
+            guard !value.isEmpty else {
+                throw ResolutionFailure.invalid("api-key-file has an empty path")
+            }
+            guard supportsDaemonKeyFile(runner) else {
+                throw ResolutionFailure.invalid("api-key-file cannot be represented safely for runner \(runnerDescription(runner)); use a runner with daemon key-file support")
+            }
+        case .huggingFace, .unsupported, nil:
+            break
+        }
+        return credential
+    }
+
+    static func validateCredentialConflict(hasAPIKey: Bool, hasAPIKeyFile: Bool) throws {
+        if hasAPIKey && hasAPIKeyFile {
+            throw ResolutionFailure.invalid("api-key and api-key-file are both set; choose exactly one credential mechanism")
+        }
+    }
+
+    static func supportsDaemonKeyFile(_ runner: String) -> Bool {
+        runner == "llamacpp" || runner == "mtplx"
+    }
+
+    private static func runnerDescription(_ runner: String) -> String {
+        ["llamacpp", "vllm", "mtplx"].contains(runner) ? runner : "unsupported"
+    }
+
+    /// Canonical credential names are shared by policy, layer merging, and
+    /// flag rendering. This covers hyphen, underscore, camelCase, and compact
+    /// spellings rather than relying on the runner's flag alias table.
+    static func canonicalParameterKey(_ key: String) -> String? {
+        switch compact(key) {
+        case "APIKEY": return "api-key"
+        case "APIKEYFILE": return "api-key-file"
+        case "HFTOKEN", "HFT", "HUGGINGFACEHUBTOKEN": return "hf-token"
+        default: return nil
+        }
+    }
+
+    static func environmentLocation(_ key: String) -> String {
+        if isHuggingFaceCredential(key) || isEngineEnvironmentCredential(key) || compact(key) == "SPINLOOPAPITOKEN" {
+            return "ENV \(normalized(key))"
+        }
+        return "ENV"
+    }
+
+    private static func classifyParameter(_ key: String) -> ParameterCredential? {
+        if let canonical = canonicalParameterKey(key) {
+            switch canonical {
+            case "api-key": return .engineAPIKey
+            case "api-key-file": return .engineAPIKeyFile
+            case "hf-token": return .huggingFace
+            default: break
+            }
+        }
+        return isCredentialName(key) ? .unsupported : nil
     }
 
     private static func validateLayer(_ layer: [String: String]) throws {
@@ -716,31 +910,58 @@ private enum CredentialPolicy {
         .invalid("HF_TOKEN, hf-token, and hft are credentials and cannot be represented safely for daemon deployment; remove them or use a supported credential mechanism")
     }
 
-    static func environmentLocation(_ key: String) -> String {
-        let name = normalized(key)
-        if ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HFT", "API_KEY", "API_KEY_FILE", "SPINLOOP_API_TOKEN"].contains(name) {
-            return "ENV \(name)"
+    private static func daemonTokenReferenceError(location: String) -> ResolutionFailure {
+        .invalid("SPINLOOP_API_TOKEN is restricted to daemon Authorization and cannot be used in \(location)")
+    }
+
+    private static func validateURLCredentials(_ raw: String, assumeScheme: Bool, location: String) throws {
+        if !assumeScheme && !raw.contains("://") { return }
+        let value = raw.contains("://") ? raw : "http://\(raw)"
+        guard let components = URLComponents(string: value),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return
         }
-        return "ENV"
+        if components.user != nil || components.password != nil {
+            throw ResolutionFailure.invalid("\(location) URL credentials are not supported for daemon deployment")
+        }
     }
 
     private static func normalized(_ key: String) -> String {
-        key.trimmingCharacters(in: .whitespacesAndNewlines)
-            .uppercased()
-            .replacingOccurrences(of: "-", with: "_")
+        let input = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        var result = ""
+        var previous: Character?
+        for character in input {
+            if !character.isLetter && !character.isNumber {
+                result += "_"
+                previous = character
+                continue
+            }
+            if character.isUppercase, let previous, previous.isLowercase || previous.isNumber {
+                result += "_"
+            }
+            result += String(character).uppercased()
+            previous = character
+        }
+        return result
+    }
+
+    private static func compact(_ key: String) -> String {
+        normalized(key).replacingOccurrences(of: "_", with: "")
     }
 
     private static func isHuggingFaceCredential(_ key: String) -> Bool {
-        ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HFT"].contains(normalized(key))
+        ["HFTOKEN", "HUGGINGFACEHUBTOKEN", "HFT"].contains(compact(key))
     }
 
     private static func isEngineEnvironmentCredential(_ key: String) -> Bool {
-        ["API_KEY", "APIKEY", "API_KEY_FILE", "APIKEYFILE", "ENGINE_API_KEY", "ENGINE_KEY", "ENGINE_API_KEY_FILE"].contains(normalized(key))
+        ["APIKEY", "APIKEYFILE", "ENGINEAPIKEY", "ENGINEKEY", "ENGINEAPIKEYFILE"].contains(compact(key))
     }
 
     private static func isCredentialName(_ key: String) -> Bool {
         let name = normalized(key)
-        if ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS", "KEY"].contains(name) {
+        let compactName = compact(key)
+        if ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS", "KEY"].contains(name)
+            || ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS", "KEY"].contains(compactName) {
             return true
         }
         return name.hasSuffix("_TOKEN")
@@ -754,6 +975,17 @@ private enum CredentialPolicy {
             || name.hasSuffix("_ACCESS_KEY_ID")
             || name.hasSuffix("_SECRET_ACCESS_KEY")
             || name.contains("_ACCESS_KEY_")
+            || compactName.hasSuffix("APITOKEN")
+            || compactName.hasSuffix("APISECRET")
+            || compactName.hasSuffix("APIPASSWORD")
+    }
+
+    private static func isNameStart(_ character: Character) -> Bool {
+        character == "_" || character.isLetter
+    }
+
+    private static func isNameCharacter(_ character: Character) -> Bool {
+        isNameStart(character) || character.isNumber
     }
 }
 
@@ -863,7 +1095,7 @@ private struct DeployConfigDerivation {
     private func expand(_ parameter: PresetParameter) throws -> PresetParameter {
         PresetParameter(
             key: parameter.key,
-            value: try EnvironmentReferences.expand(
+            value: try CredentialPolicy.expand(
                 parameter.value,
                 variables: variables,
                 location: "preset parameter"
@@ -954,7 +1186,7 @@ private struct DeployConfigDerivation {
         // credential that was present in the preset or an earlier PARAM line.
         for layer in layers {
             for parameter in layer {
-                try CredentialPolicy.validateParameter(parameter)
+                try CredentialPolicy.validateParameterForRunner(parameter, runner: runner)
             }
         }
         let merged = mergedParameters(layers, runner: runner)
@@ -962,44 +1194,27 @@ private struct DeployConfigDerivation {
         var engineApiKey: String?
         var apiKeyFile: String?
         for parameter in merged {
-            try CredentialPolicy.validateParameter(parameter)
-            let name = canonical(parameter.key, runner: runner)
+            let credential = try CredentialPolicy.validateParameterForRunner(parameter, runner: runner)
             let value = parameter.value.trimmingCharacters(in: .whitespaces)
-            switch name {
-            case "hf-token", "hft":
-                // hft is llama.cpp's short alias, but a dialect without that
-                // alias must not turn the same spelling into --hft <secret>.
-                // Reject both spellings for every supported runner.
-                throw ResolutionFailure.invalid("hf-token/hft is a credential and cannot be represented safely for runner \(runner); remove it or use the daemon's supported credential mechanism")
-            case "api-key":
-                guard !value.isEmpty else {
-                    throw ResolutionFailure.invalid("api-key has no value; provide a key through the daemon's supported credential mechanism")
-                }
-                guard supportsDaemonKeyFile(runner) else {
-                    throw ResolutionFailure.invalid("api-key cannot be represented safely for runner \(runner); use a runner with daemon key-file support")
-                }
+            switch credential {
+            case .engineAPIKey:
                 engineApiKey = value
-            case "api-key-file":
-                guard !value.isEmpty else {
-                    throw ResolutionFailure.invalid("api-key-file has an empty path")
-                }
-                guard supportsDaemonKeyFile(runner) else {
-                    throw ResolutionFailure.invalid("api-key-file cannot be represented safely for runner \(runner); use a runner with daemon key-file support")
-                }
+            case .engineAPIKeyFile:
                 apiKeyFile = value
-                retained.append(PresetParameter(key: parameter.key, value: value))
-            default:
+                retained.append(parameter)
+            case .huggingFace, .unsupported:
+                // validateParameterForRunner has already rejected these; keep
+                // a safe fail-closed branch if this function is changed.
+                throw ResolutionFailure.invalid("unsupported credential cannot be rendered as a serve argument")
+            case nil:
                 retained.append(parameter)
             }
         }
-        if engineApiKey != nil && apiKeyFile != nil {
-            throw ResolutionFailure.invalid("api-key and api-key-file are both set; choose exactly one credential mechanism")
-        }
+        try CredentialPolicy.validateCredentialConflict(
+            hasAPIKey: engineApiKey != nil,
+            hasAPIKeyFile: apiKeyFile != nil
+        )
         return (renderFlags(retained, runner: runner), engineApiKey)
-    }
-
-    private static func supportsDaemonKeyFile(_ runner: String) -> Bool {
-        runner == "llamacpp" || runner == "mtplx"
     }
 
     private static func mergedParameters(_ layers: [[PresetParameter]], runner: String) -> [PresetParameter] {
@@ -1042,6 +1257,9 @@ private struct DeployConfigDerivation {
     }
 
     private static func canonical(_ key: String, runner: String) -> String {
+        if let credential = CredentialPolicy.canonicalParameterKey(key) {
+            return credential
+        }
         let name = key.trimmingCharacters(in: .whitespaces).lowercased()
         guard runner == "llamacpp" else { return name }
         let aliases = [

@@ -77,6 +77,61 @@ final class LayeredDaemonTokenProviderTests: XCTestCase {
         XCTAssertEqual(token, "env-secret")
     }
 
+    func testInvalidCredentialLayersFailBeforeDaemonRequest() async throws {
+        for layer in ["dotenv", "ENV"] {
+            let secret = "invalid-\(layer)-credential"
+            let source: URL
+            if layer == "dotenv" {
+                source = try writeAlias()
+                try Data("SPINLOOP_API_TOKEN=valid-secret\nHF_TOKEN=\(secret)\n".utf8).write(to: source.deletingLastPathComponent().appendingPathComponent(".env"))
+            } else {
+                source = try writeAlias(environment: "valid-secret")
+                try Data("ENV hft=\(secret)\n".utf8).write(to: source, options: .appending)
+                try? FileManager.default.removeItem(at: source.deletingLastPathComponent().appendingPathComponent(".env"))
+            }
+            let provider = LayeredDaemonTokenProvider(environment: [:], configDirectory: temporaryDirectory.path)
+            let transport = FakeTransport { request in
+                self.response(request, body: #"{"instances":[]}"#)
+            }
+            let client = URLSessionDaemonClient(
+                baseURL: URL(string: "http://127.0.0.1:4242")!,
+                tokenProvider: provider,
+                transport: transport
+            )
+            do {
+                _ = try await client.listInstances()
+                XCTFail("invalid credential layer authenticated a daemon request")
+            } catch {
+                XCTAssertEqual(error as? DaemonClientError, .tokenResolutionFailed, layer)
+                XCTAssertFalse(error.localizedDescription.contains(secret), layer)
+            }
+            XCTAssertTrue(transport.requests.isEmpty, layer)
+        }
+    }
+
+    func testProcessOnlyInvalidCredentialFailsBeforeDaemonRequest() async throws {
+        let provider = LayeredDaemonTokenProvider(
+            environment: ["SPINLOOP_API_TOKEN": "valid-secret", "HF_TOKEN": "invalid-process-secret"],
+            configDirectory: temporaryDirectory.path
+        )
+        let transport = FakeTransport { request in
+            self.response(request, body: #"{"instances":[]}"#)
+        }
+        let client = URLSessionDaemonClient(
+            baseURL: URL(string: "http://127.0.0.1:4242")!,
+            tokenProvider: provider,
+            transport: transport
+        )
+        do {
+            _ = try await client.listInstances()
+            XCTFail("invalid process credential authenticated a daemon request")
+        } catch {
+            XCTAssertEqual(error as? DaemonClientError, .tokenResolutionFailed)
+            XCTAssertFalse(error.localizedDescription.contains("invalid-process-secret"))
+        }
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
     func testDifferentAliasTokensAreAmbiguousUnlessOneIsSelected() async throws {
         // Use separate directories so each alias has its own adjacent .env.
         let alphaDirectory = temporaryDirectory.appendingPathComponent("alpha")

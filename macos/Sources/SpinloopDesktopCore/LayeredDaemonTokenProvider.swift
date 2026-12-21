@@ -46,6 +46,7 @@ public final class LayeredDaemonTokenProvider: DaemonTokenProviding, @unchecked 
 
             let aliases = try AliasStore.load(directory: configDirectory)
             if aliases.isEmpty {
+                try resolver.validateProcessEnvironment(environment)
                 return nonEmpty(environment["SPINLOOP_API_TOKEN"])
             }
 
