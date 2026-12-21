@@ -10,7 +10,8 @@ Spinloop currently requires terminal commands to inspect and control local engin
 - Poll the daemon's multi-engine status and metrics endpoints using the daemon OpenAPI specification vendored at `macos/Contracts/openapi.yaml` as the app's contract source. The app targets instance routes and explicit `instanceId`/`all:true` stop semantics; it does not provide a cutover or compatibility layer for the retired singular daemon API.
 - Present running-engine state and available statistics without treating missing values as zero, and mark failed or outdated data stale rather than current.
 - Build engine controls from the machine-local registered Spinloop aliases, with explicit CLI and configuration discovery for GUI and launchd processes.
-- Enable safe start and stop controls now. Instance stop sends a non-empty `instanceId`; stop-all sends `all:true` only after explicit user confirmation. Empty or ambiguous stop requests send nothing, and stop-all is never the default.
+- Enable safe start and stop controls now. Alias start validates the machine-local alias with the discovered CLI, derives the required deploy config, and sends it to `POST /v1/start` on the configured daemon URL; the returned `instanceId` and all failures are surfaced. Instance stop sends a non-empty `instanceId`; stop-all sends `all:true` only after explicit user confirmation. Empty or ambiguous stop requests send nothing, and stop-all is never the default.
+- Discover the CLI through explicit settings, known locations, or a validated `PATH` fallback, and package tagged releases with a reproducible archive of the `.app` bundle.
 
 ## Capabilities
 
@@ -24,4 +25,4 @@ Spinloop currently requires terminal commands to inspect and control local engin
 
 ## Impact
 
-Adds a Swift Package and macOS application sources, assets, tests, and user documentation under `macos/`, with a quickstart linked from the repository README. CI builds and tests from `macos/` and reads the vendored contract. The app consumes Spinloop's machine-local configuration read-only and uses the discovered CLI directly rather than sourcing a shell profile. Full multi-instance control uses the vendored multi-engine contract; no old singular API fallback is implemented.
+Adds a Swift Package and macOS application sources, assets, tests, and user documentation under `macos/`, with a quickstart linked from the repository README. CI builds and tests from `macos/`, parses the vendored contract with a pinned Yams dependency, and verifies a reproducible release archive. The app consumes Spinloop's machine-local configuration read-only and uses the discovered CLI directly rather than sourcing a shell profile. Full multi-instance control uses the vendored multi-engine contract; no old singular API fallback is implemented.

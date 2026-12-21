@@ -86,7 +86,11 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
             throw DaemonClientError.invalidResponse("start requires a deploy config with a runner")
         }
         let body = try JSONEncoder().encode(request)
-        return try await send(.post, path: "/v1/start", body: body)
+        let response: StartResponse = try await send(.post, path: "/v1/start", body: body)
+        guard let id = response.instanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+            throw DaemonClientError.invalidResponse("start response did not include an instanceId")
+        }
+        return response
     }
 
     public func stop(_ request: StopRequest) async throws {
@@ -154,7 +158,8 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
             throw DaemonClientError.invalidResponse("non-HTTP response")
         }
         guard (200..<300).contains(http.statusCode) else {
-            let message = (try? decoder.decode(DaemonErrorPayload.self, from: data).error) ?? ""
+            let message = (try? decoder.decode(DaemonErrorPayload.self, from: data).error)
+                ?? String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw DaemonClientError.httpStatus(http.statusCode, message)
         }
         return data

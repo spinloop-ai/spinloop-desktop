@@ -29,9 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Verify vendored daemon contract
-        run: |
-          test -f Contracts/openapi.yaml
-          grep -q '/v1/engines/{instanceId}/metrics:' Contracts/openapi.yaml
+        run: swift test --filter ContractTests
       - name: Build and test
         run: |
           swift build
@@ -40,3 +38,7 @@ jobs:
         run: |
           ./Scripts/package-app.sh release
           plutil -extract LSUIElement raw .build/release/SpinloopDesktop.app/Contents/Info.plist | grep -qx 'true'
+          python3 Scripts/archive-app.py .build/release/SpinloopDesktop.app .build/release/SpinloopDesktop.app.zip
+          python3 Scripts/archive-app.py .build/release/SpinloopDesktop.app .build/release/SpinloopDesktop-second.app.zip
+          cmp .build/release/SpinloopDesktop.app.zip .build/release/SpinloopDesktop-second.app.zip
+          unzip -l .build/release/SpinloopDesktop.app.zip | grep -q 'SpinloopDesktop.app/Contents/MacOS/SpinloopDesktop'

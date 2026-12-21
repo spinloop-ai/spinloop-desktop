@@ -65,12 +65,12 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertEqual(resolved.path, cli.path)
     }
 
-    func testProcessExecutorUsesExplicitCLIAndConfigWithoutShell() throws {
+    func testProcessExecutorUsesExplicitCLIAndConfigWithoutShell() async throws {
         let cli = temporaryDirectory.appendingPathComponent("spinloop-fake")
         let script = "#!/bin/sh\nprintf 'args=%s config=%s path=%s' \"$*\" \"$SPINLOOP_CONFIG_DIR\" \"$PATH\"\n"
         XCTAssertTrue(FileManager.default.createFile(atPath: cli.path, contents: Data(script.utf8)))
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
-        let result = try ProcessCLIExecutor().execute(
+        let result = try await ProcessCLIExecutor().execute(
             executable: cli,
             arguments: ["serve", "registered-alias", "--api"],
             environment: ["PATH": "", "SPINLOOP_CONFIG_DIR": "/launchd/config"]
@@ -84,5 +84,51 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertThrowsError(try CLIDiscovery.resolve(explicit: nil, environment: ["PATH": ""], home: "/none")) { error in
             XCTAssertTrue(error.localizedDescription.contains("SPINLOOP_CLI_PATH"))
         }
+    }
+
+    func testPATHFallbackAppendsSpinloopExecutableName() throws {
+        let bin = temporaryDirectory.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let executable = bin.appendingPathComponent("spinloop")
+        XCTAssertTrue(FileManager.default.createFile(atPath: executable.path, contents: Data("#!/bin/sh\nexit 0\n".utf8)))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let resolved = try CLIDiscovery.resolve(environment: ["PATH": bin.path], home: "/none", knownLocations: [])
+        XCTAssertEqual(resolved.path, executable.path)
+    }
+
+    func testPATHRejectsDirectoriesAndNonExecutableFiles() throws {
+        let bin = temporaryDirectory.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let directory = bin.appendingPathComponent("spinloop")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try CLIDiscovery.resolve(environment: ["PATH": bin.path], home: "/none", knownLocations: [])) { error in
+            XCTAssertEqual(error as? DiscoveryError, .cliNotFound)
+        }
+        try FileManager.default.removeItem(at: directory)
+        XCTAssertTrue(FileManager.default.createFile(atPath: directory.path, contents: Data("not executable".utf8)))
+        XCTAssertThrowsError(try CLIDiscovery.resolve(environment: ["PATH": bin.path], home: "/none", knownLocations: [])) { error in
+            XCTAssertEqual(error as? DiscoveryError, .cliNotFound)
+        }
+    }
+
+    func testExplicitDirectoryIsNotAcceptedAsCLI() throws {
+        XCTAssertThrowsError(try CLIDiscovery.resolve(explicit: temporaryDirectory.path, environment: ["PATH": ""], home: "/none")) { error in
+            XCTAssertEqual(error as? DiscoveryError, .cliNotExecutable(temporaryDirectory.path))
+        }
+    }
+
+    func testProcessExecutorDrainsLargeStdoutAndStderr() async throws {
+        let cli = temporaryDirectory.appendingPathComponent("spinloop-loud")
+        let script = "#!/bin/sh\n/bin/dd if=/dev/zero bs=1048576 count=1 2>/dev/null\n/bin/dd if=/dev/zero bs=1048576 count=1 1>&2 2>/dev/null\n"
+        XCTAssertTrue(FileManager.default.createFile(atPath: cli.path, contents: Data(script.utf8)))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        let result = try await ProcessCLIExecutor().execute(
+            executable: cli,
+            arguments: [],
+            environment: ["PATH": "/bin:/usr/bin"]
+        )
+        XCTAssertEqual(result.status, 0)
+        XCTAssertEqual(result.standardOutput.utf8.count, 1_048_576)
+        XCTAssertEqual(result.standardError.utf8.count, 1_048_576)
     }
 }

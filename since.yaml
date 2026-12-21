@@ -7,6 +7,6 @@ before:
   - script: |
       npm ci
       npx openspec validate --all --strict
-      if [ -f Package.swift ]; then
-        swift test
+      if [ -f macos/Package.swift ]; then
+        (cd macos && swift test)
       fi

@@ -13,6 +13,7 @@ public final class MenuBarController: NSObject {
     public private(set) var instances: [EngineInstance] = []
     public private(set) var metrics: [String: EngineMetrics] = [:]
     public private(set) var stale = false
+    public private(set) var lastStartedInstanceID: String?
     public var errorMessage: String? {
         let message = [aliasErrorMessage, daemonErrorMessage].compactMap { $0 }.joined(separator: "\n")
         return message.isEmpty ? nil : message
@@ -44,7 +45,7 @@ public final class MenuBarController: NSObject {
             baseURL: baseURL,
             token: environment["SPINLOOP_API_TOKEN"]
         )
-        self.starter = starter ?? ProcessAliasStarter()
+        self.starter = starter ?? DaemonAliasStarter()
         super.init()
         menu.title = "Spinloop"
     }
@@ -182,23 +183,41 @@ public final class MenuBarController: NSObject {
         }
     }
 
-    @MainActor
-    public func startAlias(_ alias: Alias) {
-        do {
-            let cli = try CLIDiscovery.resolve(
-                explicit: defaults.string(forKey: AppSettings.cliPathKey),
-                environment: environment
-            )
-            let directory = try ConfigurationDiscovery.directory(
-                explicit: defaults.string(forKey: AppSettings.configDirectoryKey),
-                environment: environment
-            )
-            try starter.start(alias: alias, cli: cli, configDirectory: directory, daemonURL: clientBaseURL)
-            aliasErrorMessage = nil
-        } catch {
-            aliasErrorMessage = error.localizedDescription
+    @discardableResult
+    public func startAlias(_ alias: Alias) -> Task<Void, Never> {
+        lastStartedInstanceID = nil
+        return Task { @MainActor in
+            do {
+                let cli = try CLIDiscovery.resolve(
+                    explicit: defaults.string(forKey: AppSettings.cliPathKey),
+                    environment: environment
+                )
+                let directory = try ConfigurationDiscovery.directory(
+                    explicit: defaults.string(forKey: AppSettings.configDirectoryKey),
+                    environment: environment
+                )
+                let response = try await starter.start(
+                    alias: alias,
+                    cli: cli,
+                    configDirectory: directory,
+                    daemonURL: clientBaseURL,
+                    environment: environment
+                )
+                guard let id = response.instanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+                    throw DaemonClientError.invalidResponse("start response did not include an instanceId")
+                }
+                lastStartedInstanceID = id
+                aliasErrorMessage = nil
+                daemonErrorMessage = nil
+                stale = true
+                rebuildMenu()
+                _ = self.refresh()
+            } catch {
+                lastStartedInstanceID = nil
+                aliasErrorMessage = error.localizedDescription
+                rebuildMenu()
+            }
         }
-        rebuildMenu()
     }
 
     private var clientBaseURL: URL {
@@ -215,6 +234,9 @@ public final class MenuBarController: NSObject {
         }
         if let errorMessage {
             menu.addItem(disabledItem(errorMessage))
+        }
+        if let lastStartedInstanceID {
+            menu.addItem(disabledItem("Started instance: \(lastStartedInstanceID)"))
         }
         if instances.isEmpty {
             menu.addItem(disabledItem("No engine instances"))
@@ -276,7 +298,7 @@ public final class MenuBarController: NSObject {
 
     @objc private func startAliasItem(_ sender: NSMenuItem) {
         guard let alias = sender.representedObject as? Alias else { return }
-        startAlias(alias)
+        _ = startAlias(alias)
     }
 
     @objc private func stopInstanceItem(_ sender: NSMenuItem) {

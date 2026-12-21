@@ -101,6 +101,17 @@ final class DaemonClientTests: XCTestCase {
         XCTAssertEqual(started.state, .running)
     }
 
+    func testStartRejectsResponseWithoutInstanceID() async throws {
+        let transport = FakeTransport { request in self.response(request, body: #"{"state":"running"}"#) }
+        let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, transport: transport)
+        do {
+            _ = try await client.start(StartRequest(runner: "llamacpp", modelId: "org/model"))
+            XCTFail("start without an instance ID was reported as success")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("instanceId"))
+        }
+    }
+
     func testConnectionFailureIsSurfaced() async throws {
         let transport = FakeTransport { _ in
             throw URLError(.notConnectedToInternet)

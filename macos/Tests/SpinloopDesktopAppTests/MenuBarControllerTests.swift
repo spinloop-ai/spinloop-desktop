@@ -50,15 +50,60 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     }
 }
 
+private final class LoudAliasStarter: AliasStarter, @unchecked Sendable {
+    private let lock = NSLock()
+    private var outputByteCount = 0
+    private var finished = false
+
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+
+    var recordedOutputByteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return outputByteCount
+    }
+
+    func start(alias: Alias, cli: URL, configDirectory: String, daemonURL: URL, environment: [String: String]) async throws -> StartResponse {
+        let result = try await ProcessCLIExecutor().execute(executable: cli, arguments: [], environment: environment)
+        lock.lock()
+        outputByteCount = result.standardOutput.utf8.count + result.standardError.utf8.count
+        lock.unlock()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        lock.lock()
+        finished = true
+        lock.unlock()
+        return StartResponse(instanceId: "loud-instance", state: .running)
+    }
+}
+
 final class FakeAliasStarter: AliasStarter, @unchecked Sendable {
     private let lock = NSLock()
     private var started: [Alias] = []
     var aliases: [Alias] { started }
+    var startError: Error?
+    var startDelayNanoseconds: UInt64 = 0
+    private var daemonAddresses: [String] = []
 
-    func start(alias: Alias, cli: URL, configDirectory: String, daemonURL: URL) throws {
+    var recordedDaemonURLs: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return daemonAddresses
+    }
+
+    func start(alias: Alias, cli: URL, configDirectory: String, daemonURL: URL, environment: [String: String]) async throws -> StartResponse {
         lock.lock()
         started.append(alias)
+        daemonAddresses.append(daemonURL.absoluteString)
         lock.unlock()
+        if startDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: startDelayNanoseconds)
+        }
+        if let startError { throw startError }
+        return StartResponse(instanceId: "new-instance", state: .running)
     }
 }
 
@@ -162,5 +207,47 @@ final class MenuBarControllerTests: XCTestCase {
         controller.reloadAliases()
         XCTAssertTrue(controller.aliases.isEmpty)
         XCTAssertTrue(controller.menu.items.contains { $0.title == "No registered aliases" })
+    }
+
+    func testAliasStartTracksInstanceAndSurfacesFailure() async throws {
+        let (controller, _, starter, defaults) = makeController()
+        defaults.set("/bin/true", forKey: AppSettings.cliPathKey)
+        defaults.set("/tmp", forKey: AppSettings.configDirectoryKey)
+        let alias = Alias(name: "registered", reference: "/tmp/Spinloop")
+        await controller.startAlias(alias).value
+        XCTAssertEqual(controller.lastStartedInstanceID, "new-instance")
+        XCTAssertEqual(starter.recordedDaemonURLs, ["http://127.0.0.1:4242"])
+        XCTAssertTrue(controller.menu.items.contains { $0.title == "Started instance: new-instance" })
+
+        starter.startError = DiscoveryError.cliFailed("start failed")
+        await controller.startAlias(alias).value
+        XCTAssertNil(controller.lastStartedInstanceID)
+        XCTAssertTrue(controller.errorMessage?.contains("start failed") == true)
+    }
+
+    func testAliasStartRemainsResponsiveWithLargeProcessOutput() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cli = directory.appendingPathComponent("spinloop-loud")
+        let script = "#!/bin/sh\n/bin/dd if=/dev/zero bs=1048576 count=1 2>/dev/null\n/bin/dd if=/dev/zero bs=1048576 count=1 1>&2 2>/dev/null\n"
+        try Data(script.utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        defaults.set(cli.path, forKey: AppSettings.cliPathKey)
+        defaults.set(directory.path, forKey: AppSettings.configDirectoryKey)
+        let starter = LoudAliasStarter()
+        let controller = MenuBarController(
+            client: FakeDaemonClient(),
+            starter: starter,
+            defaults: defaults,
+            environment: ["PATH": "/bin:/usr/bin"]
+        )
+        let task = controller.startAlias(Alias(name: "registered", reference: "/tmp/Spinloop"))
+        await Task.yield()
+        XCTAssertFalse(starter.isFinished, "the main actor was blocked by process output")
+        await task.value
+        XCTAssertEqual(starter.recordedOutputByteCount, 2 * 1_048_576)
+        XCTAssertEqual(controller.lastStartedInstanceID, "loud-instance")
     }
 }

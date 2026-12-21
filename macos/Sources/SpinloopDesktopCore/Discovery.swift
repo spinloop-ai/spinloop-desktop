@@ -16,6 +16,7 @@ public enum DiscoveryError: Error, Equatable, LocalizedError {
     case cliNotFound
     case cliNotExecutable(String)
     case cliFailed(String)
+    case aliasResolutionFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -29,6 +30,8 @@ public enum DiscoveryError: Error, Equatable, LocalizedError {
             return "The configured Spinloop CLI is not executable: \(path)"
         case .cliFailed(let message):
             return "Spinloop CLI failed: \(message)"
+        case .aliasResolutionFailed(let message):
+            return "Cannot resolve Spinloop alias: \(message)"
         }
     }
 }
@@ -89,34 +92,49 @@ public enum AliasStore {
 }
 
 public enum CLIDiscovery {
+    private static let executableName = "spinloop"
+
     public static func resolve(
         explicit: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: String? = nil,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        knownLocations: [String]? = nil
     ) throws -> URL {
         let configured = explicit ?? environment["SPINLOOP_CLI_PATH"] ?? environment["SPINLOOP_CLI"]
         if let configured, !configured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard fileManager.isExecutableFile(atPath: configured) else {
+            guard isExecutable(fileManager, atPath: configured) else {
                 throw DiscoveryError.cliNotExecutable(configured)
             }
             return URL(fileURLWithPath: configured)
         }
 
         let homeDirectory = home ?? NSHomeDirectory()
-        var candidates = [
-            "/usr/local/bin/spinloop",
-            "/opt/homebrew/bin/spinloop",
-            "/usr/bin/spinloop",
-            (homeDirectory as NSString).appendingPathComponent(".local/bin/spinloop")
+        let locations = knownLocations ?? [
+            "/usr/local/bin/\(executableName)",
+            "/opt/homebrew/bin/\(executableName)",
+            "/usr/bin/\(executableName)",
+            (homeDirectory as NSString).appendingPathComponent(".local/bin/\(executableName)")
         ]
+        var candidates = locations
         if let path = environment["PATH"] {
-            candidates.append(contentsOf: path.split(separator: ":", omittingEmptySubsequences: true).map { String($0) })
+            // PATH contains directories, not executable paths. Keep empty
+            // entries out: an empty PATH must not turn into the current
+            // directory or accidentally select an unrelated executable.
+            candidates.append(contentsOf: path.split(separator: ":", omittingEmptySubsequences: true).map {
+                (String($0) as NSString).appendingPathComponent(executableName)
+            })
         }
-        for candidate in candidates where !candidate.isEmpty && fileManager.isExecutableFile(atPath: candidate) {
+        for candidate in candidates where !candidate.isEmpty && isExecutable(fileManager, atPath: candidate) {
             return URL(fileURLWithPath: candidate)
         }
         throw DiscoveryError.cliNotFound
+    }
+
+    private static func isExecutable(_ fileManager: FileManager, atPath path: String) -> Bool {
+        guard fileManager.isExecutableFile(atPath: path) else { return false }
+        guard let attributes = try? fileManager.attributesOfItem(atPath: path) else { return false }
+        return (attributes[.type] as? FileAttributeType) == .typeRegular
     }
 }
 
@@ -133,15 +151,51 @@ public struct CLIResult: Equatable, Sendable {
 }
 
 public protocol CLIExecutor: Sendable {
-    func execute(executable: URL, arguments: [String], environment: [String: String]) throws -> CLIResult
+    func execute(executable: URL, arguments: [String], environment: [String: String]) async throws -> CLIResult
+}
+
+private final class CLIOutputBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Data()
+
+    func append(_ data: Data) {
+        lock.lock()
+        value.append(data)
+        lock.unlock()
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 }
 
 /// Direct Process execution: no shell, profile sourcing, or PATH lookup is
-/// involved once the executable URL has been resolved.
+/// involved once the executable URL has been resolved. The blocking process
+/// work runs on a detached queue, while both pipes are drained concurrently;
+/// waiting for exit before reading either pipe can deadlock on a full pipe.
 public struct ProcessCLIExecutor: CLIExecutor {
     public init() {}
 
-    public func execute(executable: URL, arguments: [String], environment: [String: String]) throws -> CLIResult {
+    public func execute(executable: URL, arguments: [String], environment: [String: String]) async throws -> CLIResult {
+        try await withCheckedThrowingContinuation { continuation in
+            Task.detached {
+                do {
+                    let result = try Self.executeBlocking(
+                        executable: executable,
+                        arguments: arguments,
+                        environment: environment
+                    )
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func executeBlocking(executable: URL, arguments: [String], environment: [String: String]) throws -> CLIResult {
         let process = Process()
         let output = Pipe()
         let error = Pipe()
@@ -155,17 +209,32 @@ public struct ProcessCLIExecutor: CLIExecutor {
         } catch {
             throw DiscoveryError.cliFailed(error.localizedDescription)
         }
+
+        let outputBuffer = CLIOutputBuffer()
+        let errorBuffer = CLIOutputBuffer()
+        let readers = DispatchGroup()
+        readers.enter()
+        DispatchQueue.global().async {
+            outputBuffer.append(output.fileHandleForReading.readDataToEndOfFile())
+            readers.leave()
+        }
+        readers.enter()
+        DispatchQueue.global().async {
+            errorBuffer.append(error.fileHandleForReading.readDataToEndOfFile())
+            readers.leave()
+        }
         process.waitUntilExit()
-        let outputData = output.fileHandleForReading.readDataToEndOfFile()
-        let errorData = error.fileHandleForReading.readDataToEndOfFile()
+        readers.wait()
+
         let result = CLIResult(
             status: process.terminationStatus,
-            standardOutput: String(data: outputData, encoding: .utf8) ?? "",
-            standardError: String(data: errorData, encoding: .utf8) ?? ""
+            standardOutput: String(decoding: outputBuffer.snapshot(), as: UTF8.self),
+            standardError: String(decoding: errorBuffer.snapshot(), as: UTF8.self)
         )
-        guard result.status == 0 else {
+        guard result.status == 0, process.terminationReason == .exit else {
             let message = result.standardError.isEmpty ? result.standardOutput : result.standardError
-            throw DiscoveryError.cliFailed(message.isEmpty ? "exit status \(result.status)" : message)
+            let reason = process.terminationReason == .exit ? "exit status \(result.status)" : "termination reason \(process.terminationReason.rawValue)"
+            throw DiscoveryError.cliFailed(message.isEmpty ? reason : message)
         }
         return result
     }

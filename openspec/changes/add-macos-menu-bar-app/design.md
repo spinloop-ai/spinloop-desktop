@@ -29,19 +29,21 @@ Add `macos/Package.swift` with separate core, AppKit application, executable, an
 
 ### Vendored OpenAPI-checked daemon client
 
-Use a small `URLSession` client with Codable models for the multi-engine instance list, instance status, metrics, start, and error payloads. Add a contract test that reads `macos/Contracts/openapi.yaml` and verifies the routes and schemas used by the client; the YAML remains the source of truth and is not read from the main repository. Poll instance status and metrics with cancellation, configurable daemon address, and explicit connection/authentication/error states. Optional fields remain `nil` in the model and are rendered as unavailable, while failed refreshes mark previous data stale.
+Use a small `URLSession` client with Codable models for the multi-engine instance list, instance status, metrics, start, and error payloads. Add a contract test that parses `macos/Contracts/openapi.yaml` with the pinned Yams package and verifies the routes, request bodies, response references, and flattened schemas used by the client; the YAML remains the source of truth and is not read from the main repository. Refresh by listing instances and reading each instance's metrics with cancellation, configurable daemon address, and explicit connection/authentication/error states. Optional fields remain `nil` in the model and are rendered as unavailable, while failed refreshes mark previous data stale.
 
 A generated client was considered, but a generator adds another pinned tool and CI input; the contract test provides the required drift protection with a smaller runtime footprint.
 
 ### Explicit discovery and CLI-based alias resolution
 
-A discovery service uses an explicit app setting first, then known absolute Spinloop CLI locations, with `PATH` only as a fallback. It invokes the CLI directly rather than sourcing a shell profile. Configuration discovery mirrors `internal/config/config.go`; an explicit app configuration-directory setting overrides the environment for the app and is passed to the CLI as `SPINLOOP_CONFIG_DIR`. The app reads the aliases map read-only, sorts alias names for stable menus, and delegates Spinloop selection parsing to the discovered CLI instead of duplicating its grammar.
+A discovery service uses an explicit app setting first, then known absolute Spinloop CLI locations, with `PATH` only as a fallback. Each `PATH` entry is treated as a directory and appended with the `spinloop` executable name; directories and non-executable files are rejected. The app invokes the CLI directly rather than sourcing a shell profile. Configuration discovery mirrors `internal/config/config.go`; an explicit app configuration-directory setting overrides the environment for the app and is passed to the CLI as `SPINLOOP_CONFIG_DIR`. The app reads the aliases map read-only, sorts alias names for stable menus, and re-reads the selected registration before starting so a stale menu cannot choose a different target.
 
-Alias start actions invoke the discovered CLI for the selected alias and never stop or replace another engine implicitly. Daemon start requests, where used, carry a complete deploy config and never rely on the retired stored-config fallback.
+Alias start first invokes `spinloop serve <alias> --dry-run` to validate the alias and its Spinloop/preset through the discovered CLI. The CLI has no JSON deploy-config export, so the app then derives the runner-neutral `StartRequest` from the freshly resolved machine-local source, including preset and parameter layering, and sends that complete body to `POST /v1/start`. The daemon owns the engine process and returns the new `instanceId`; the app never launches a foreground `serve --api` process or relies on the retired stored-config fallback. Resolution, process, HTTP, and exit failures are propagated to the menu.
+
+The CLI executor drains stdout and stderr concurrently while waiting for process termination and performs blocking process work off the main actor, preventing large dry-run output from deadlocking the UI.
 
 ### Presentation and refresh lifecycle
 
-The menu shows connection/state, instance identity, uptime, and available engine/host statistics, followed by alias-based controls and settings/error actions. A five-second polling task refreshes the daemon. Refresh tasks are cancelled when a newer refresh starts or the app stops, and errors are visible in the menu rather than silently leaving apparently current data. Missing optional values are rendered as “Unavailable”; stale values are labelled and never presented as a fresh reading.
+The menu shows connection/state, instance identity, uptime, and available engine/host statistics, followed by alias-based controls and settings/error actions. A five-second polling task refreshes the daemon by listing instances and reading per-instance metrics. Refresh tasks are cancelled when a newer refresh starts or the app stops, and errors are visible in the menu rather than silently leaving apparently current data. Missing optional values are rendered as “Unavailable”; stale values are labelled and never presented as a fresh reading.
 
 ### Fail-closed stop policy
 
@@ -53,7 +55,8 @@ A stop policy sits in front of the daemon client. It requires exactly one of a n
 - **Minimal launchd environment** → use explicit settings and absolute CLI/config discovery, and test with empty inherited environment variables.
 - **Optional or stale statistics** → distinguish missing, failed, and stale values instead of converting absence to zero.
 - **Credential exposure** → use the daemon's environment-based token mechanism or a secure app setting/Keychain, and never write tokens to logs or `config.json`.
-- **Alias start lifecycle** → launch only the explicitly selected alias through the discovered CLI, retain the child process for the app lifetime, and never infer a stop-all action from app termination or alias selection.
+- **Alias start lifecycle** → validate only the explicitly selected alias through the discovered CLI, send its complete deploy config to the configured daemon, and let the daemon own the instance; never infer a stop-all action from app termination or alias selection.
+- **Release artifact** → tagged releases build the app on macOS and attach a deterministic zip containing the `.app` bundle; an initial tag without a changelog section uses the tag as notes rather than failing or inventing history.
 
 ## Migration Plan
 

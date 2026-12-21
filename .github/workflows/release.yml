@@ -36,6 +36,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Build and archive app bundle
+        working-directory: macos
+        run: |
+          swift build -c release
+          ./Scripts/package-app.sh release
+          plutil -extract LSUIElement raw .build/release/SpinloopDesktop.app/Contents/Info.plist | grep -qx 'true'
+          python3 Scripts/archive-app.py .build/release/SpinloopDesktop.app .build/release/SpinloopDesktop.app.zip
       - name: Extract changelog entry
         run: |
           awk -v version="${GITHUB_REF_NAME#v}" '
@@ -44,10 +51,11 @@ jobs:
             in_release { print }
           ' CHANGELOG.md > release-notes.md
           if [ ! -s release-notes.md ]; then
-            echo "No changelog entry found for ${GITHUB_REF_NAME#v}" >&2
-            exit 1
+            # The first tag has no previous release or changelog section. Use
+            # the tag itself rather than inventing a release history.
+            printf 'Release %s\n' "${GITHUB_REF_NAME}" > release-notes.md
           fi
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md
+        run: gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md macos/.build/release/SpinloopDesktop.app.zip

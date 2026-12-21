@@ -13,7 +13,7 @@ swift test
 open .build/release/SpinloopDesktop.app
 ```
 
-The packaging script creates a real `.app` bundle with `LSUIElement=true`, so the app appears in the menu bar rather than the Dock. `SpinloopIcon.icns` is a monochrome Spinloop mark; the running status item also sets `NSImage.isTemplate` so AppKit renders it correctly in light and dark appearances.
+The packaging script creates a real `.app` bundle with `LSUIElement=true`, so the app appears in the menu bar rather than the Dock. `SpinloopIcon.icns` is a monochrome Spinloop mark; the running status item also sets `NSImage.isTemplate` so AppKit renders it correctly in light and dark appearances. Tagged releases attach `SpinloopDesktop.app.zip`, a reproducible archive made with `python3 Scripts/archive-app.py`.
 
 ## Configuration and launchd
 
@@ -32,10 +32,10 @@ For launchd, supply the environment in the service definition or set the corresp
 
 ## Status, metrics, and controls
 
-The app lists instances from `GET /v1/engines`, reads each instance from `GET /v1/engines/{instanceId}`, and reads `GET /v1/engines/{instanceId}/metrics`. The checked-in contract is `Contracts/openapi.yaml`; contract tests and CI use that file, not a path in another repository.
+The app lists instances from `GET /v1/engines` and reads `GET /v1/engines/{instanceId}/metrics` for each returned instance. The checked-in contract is `Contracts/openapi.yaml`; parsed contract tests and CI use that file, not a path in another repository.
 
-The app refreshes every five seconds. Missing optional values are labelled **Unavailable**, never converted to zero. If a refresh fails, previous values are labelled **Stale data** and the error is shown in the menu. Refresh work is cancelled when a newer refresh starts.
+The app refreshes every five seconds using the instance list plus per-instance metrics. Missing optional values are labelled **Unavailable**, never converted to zero. If a refresh fails, previous values are labelled **Stale data** and the error is shown in the menu. Refresh work is cancelled when a newer refresh starts.
 
-**Start alias** invokes the discovered CLI directly for that explicit alias with `spinloop serve … --api`; it does not stop or replace another engine. Instance stop sends a non-empty `instanceId` to `POST /v1/stop`. **Stop All Engines…** is a separate destructive action and sends `{ "all": true }` only after the confirmation alert. Empty, blank, or ambiguous requests are rejected without network I/O. Quitting the app does not issue a stop request.
+**Start alias** validates the explicit alias with the discovered CLI's dry run, derives the complete deploy config from its resolved Spinloop source, and sends it to `POST /v1/start` on the configured daemon URL. The returned `instanceId` is retained and the menu refreshes; resolution, process, HTTP, and exit failures are shown instead of reporting success. It does not stop or replace another engine. Instance stop sends a non-empty `instanceId` to `POST /v1/stop`. **Stop All Engines…** is a separate destructive action and sends `{ "all": true }` only after the confirmation alert. Empty, blank, or ambiguous requests are rejected without network I/O. Quitting the app does not issue a stop request.
 
 The app intentionally targets the multi-engine contract only; it does not emulate the retired singular status, metrics, logs, or deploy-config API.

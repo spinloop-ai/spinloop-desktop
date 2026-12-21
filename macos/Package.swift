@@ -7,6 +7,9 @@ let package = Package(
     products: [
         .executable(name: "SpinloopDesktop", targets: ["SpinloopDesktop"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/jpsim/Yams.git", exact: "5.1.3")
+    ],
     targets: [
         .target(
             name: "SpinloopDesktopCore",
@@ -25,7 +28,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SpinloopDesktopCoreTests",
-            dependencies: ["SpinloopDesktopCore"],
+            dependencies: ["SpinloopDesktopCore", .product(name: "Yams", package: "Yams")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(

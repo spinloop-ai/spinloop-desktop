@@ -533,7 +533,7 @@ components:
           format: date-time
           description: |
             When the engine last did any work, RFC 3339. The same value
-            `/v1/status` reports, from the same record. Reported whatever the
+            `/v1/engines/{instanceId}` reports, from the same record. Reported whatever the
             engine's state — a stopped engine still says when it last worked,
             even though the figures above are absent. Absent until an engine
             has run.
@@ -545,7 +545,7 @@ components:
           enum: [ready, not-ready]
           description: |
             Whether the running engine last answered its own health check.
-            The same value `/v1/status` reports, from the same record.
+            The same value `/v1/engines/{instanceId}` reports, from the same record.
             Absent, not `not-ready`, when it does not apply: no engine is
             running, its runner has no known health-check convention, or
             this daemon predates the check.

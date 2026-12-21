@@ -9,17 +9,17 @@
 ## 2. Discovery and aliases
 
 - [x] 2.1 Implement configuration-directory resolution and read-only alias loading matching `internal/config/config.go`; verify unit tests cover `SPINLOOP_CONFIG_DIR`, `XDG_CONFIG_HOME`, home fallback, explicit launchd overrides, malformed configuration, and stable alias ordering.
-- [x] 2.2 Implement explicit CLI discovery and CLI-based alias selection without shell-profile sourcing; verify fake-CLI tests succeed with an empty inherited `PATH` and report an actionable error when no CLI exists.
+- [x] 2.2 Implement explicit CLI discovery and CLI-based alias selection without shell-profile sourcing; verify fake-CLI tests succeed with an empty inherited `PATH`, normal `PATH` fallback appends `spinloop` to directory entries, directories/non-executable files are rejected, and no CLI produces an actionable error.
 
 ## 3. Daemon contract and statistics
 
-- [x] 3.1 Add an OpenAPI contract test that reads the vendored `macos/Contracts/openapi.yaml` and checks the client's instance routes and payload schemas; verify the test passes without an external main-repository path and fails when a fixture introduces drift.
+- [x] 3.1 Add a parsed OpenAPI contract test using the pinned Yams dependency that reads the vendored `macos/Contracts/openapi.yaml` and validates the client's routes, request bodies, response references, and flattened payload schemas; verify it passes without an external main-repository path and fails meaningful route/schema drift fixtures.
 - [x] 3.2 Implement the daemon status/metrics client and cancellable refresh lifecycle; verify mocked-transport tests cover running responses, omitted optional statistics, authentication/connection failures, stale data, and cancellation.
 - [x] 3.3 Render engine state, identity, uptime, available statistics, and alias-based controls in the menu; verify UI tests show available values, mark missing values unavailable, and provide an empty-alias state.
 
 ## 4. Safe starting and stopping
 
-- [x] 4.1 Implement alias start through explicit CLI discovery and the stop policy; verify unit tests prove missing, blank, or ambiguous requests send nothing, an instance ID is required for instance stop, and explicit `all:true` is sent only after confirmation.
+- [x] 4.1 Implement alias start through explicit CLI discovery, fresh machine-local alias resolution, CLI dry-run validation, deploy-config derivation, and `POST /v1/start` on the configured daemon URL; verify fake-transport/process tests prove the request body and returned `instanceId`, no request on resolution/process/HTTP failure, and error propagation. Keep the stop policy tests proving missing, blank, or ambiguous requests send nothing, an instance ID is required for instance stop, and explicit `all:true` is sent only after confirmation.
 - [x] 4.2 Add instance stop and confirmation states for stop-all controls; verify UI/fake-client tests show the controls enabled for the vendored multi-engine contract and record no request until the required identifier or explicit confirmation is supplied.
 
 ## 5. CI and integration validation
@@ -31,3 +31,9 @@
 ## 6. Documentation
 
 - [x] 6.1 Update the repository README and `macos/README.md` with build/install, template icon, status/metrics, aliases, explicit GUI/launchd discovery, and safe start/stop behaviour; remove superseded scaffolding/no-docs wording from the planning artifacts.
+
+## 7. Review remediation
+
+- [x] 7.1 Drain CLI stdout/stderr concurrently and move blocking process work off the main actor; verify large-pipe-output tests complete without deadlock and the menu remains responsive.
+- [x] 7.2 Build and attach a reproducible `.app` zip to tagged GitHub releases, inspect the bundle/archive in CI, and allow an initial release without an existing changelog entry.
+- [x] 7.3 Run Swift release hooks from `macos/` using `macos/Package.swift`; remove stale retired-route descriptions and align the README refresh description with list-instances plus per-instance metrics behaviour.

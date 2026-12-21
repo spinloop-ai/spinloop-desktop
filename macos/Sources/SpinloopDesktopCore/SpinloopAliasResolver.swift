@@ -1,0 +1,643 @@
+import Foundation
+
+/// Resolves a registered alias to the complete deploy config required by the
+/// multi-engine daemon. The CLI remains the authority for alias lookup and for
+/// validating the Spinloop/preset; this type turns that validated source into
+/// the runner-neutral StartRequest shape used by `/v1/start`.
+public protocol AliasResolving: Sendable {
+    func resolve(
+        alias: Alias,
+        cli: URL,
+        configDirectory: String,
+        environment: [String: String]
+    ) async throws -> StartRequest
+}
+
+public struct SpinloopAliasResolver: AliasResolving {
+    private let executor: any CLIExecutor
+    private let session: URLSession
+
+    public init(
+        executor: any CLIExecutor = ProcessCLIExecutor(),
+        session: URLSession = .shared
+    ) {
+        self.executor = executor
+        self.session = session
+    }
+
+    public func resolve(
+        alias: Alias,
+        cli: URL,
+        configDirectory: String,
+        environment: [String: String]
+    ) async throws -> StartRequest {
+        var cliEnvironment = environment
+        cliEnvironment["SPINLOOP_CONFIG_DIR"] = configDirectory
+
+        // Besides validating the alias and its Spinloop/preset, this keeps all
+        // CLI/process failures visible instead of launching a second foreground
+        // process whose stderr and exit status would be lost.
+        let result = try await executor.execute(
+            executable: cli,
+            arguments: ["serve", alias.name, "--dry-run"],
+            environment: cliEnvironment
+        )
+        guard result.status == 0 else {
+            let message = result.standardError.isEmpty ? result.standardOutput : result.standardError
+            throw DiscoveryError.cliFailed(message.isEmpty ? "exit status \(result.status)" : message)
+        }
+
+        do {
+            // Re-read the machine-local registry after the CLI validation so a
+            // stale menu snapshot cannot start a different Spinloop target.
+            let registered = try AliasStore.load(directory: configDirectory)
+                .first { $0.name == alias.name }
+            guard let registered else {
+                throw ResolutionFailure.invalid("alias \"\(alias.name)\" is not registered")
+            }
+            let source = try await SourceLoader(session: session).loadAlias(
+                reference: registered.reference,
+                configDirectory: configDirectory
+            )
+            var selection = try SpinloopSelection.parse(source.text)
+            var variables = environment
+            if source.location.isFileURL {
+                let dotEnv = source.location.deletingLastPathComponent().appendingPathComponent(".env")
+                if FileManager.default.fileExists(atPath: dotEnv.path) {
+                    let contents = try String(contentsOf: dotEnv, encoding: .utf8)
+                    for line in contents.split(separator: "\n", omittingEmptySubsequences: false) {
+                        let text = line.trimmingCharacters(in: .whitespaces)
+                        guard !text.isEmpty, !text.hasPrefix("#") else { continue }
+                        let entry = text.hasPrefix("export ") ? String(text.dropFirst(7)) : text
+                        guard let separator = entry.firstIndex(of: "=") else { continue }
+                        let key = String(entry[..<separator]).trimmingCharacters(in: .whitespaces)
+                        var value = String(entry[entry.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
+                        if value.count >= 2, (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
+                            value = String(value.dropFirst().dropLast())
+                        }
+                        variables[key] = try EnvironmentReferences.expand(value, variables: variables)
+                    }
+                }
+            }
+            for item in selection.environment {
+                variables[item.key] = try EnvironmentReferences.expand(item.value, variables: variables)
+            }
+            try selection.expandReferences(using: variables)
+            return try await DeployConfigDerivation(
+                selection: selection,
+                source: source,
+                variables: variables,
+                session: session
+            ).makeRequest()
+        } catch {
+            throw DiscoveryError.aliasResolutionFailed(error.localizedDescription)
+        }
+    }
+}
+
+private struct ResolvedSource {
+    let text: String
+    let location: URL
+}
+
+private struct SourceLoader {
+    let session: URLSession
+
+    func loadAlias(reference: String, configDirectory: String) async throws -> ResolvedSource {
+        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ResolutionFailure.invalid("the alias has an empty Spinloop reference")
+        }
+        if let scheme = URLComponents(string: trimmed)?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            var components = URLComponents(string: trimmed)!
+            if components.path.hasSuffix("/") {
+                components.path += "Spinloop"
+            }
+            guard let url = components.url else {
+                throw ResolutionFailure.invalid("invalid Spinloop URL \(trimmed)")
+            }
+            return try await load(location: url)
+        }
+
+        let path: String
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+            path = (trimmed as NSString).expandingTildeInPath
+        } else {
+            path = (configDirectory as NSString).appendingPathComponent(trimmed)
+        }
+        var url = URL(fileURLWithPath: path)
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            url.appendPathComponent("Spinloop")
+        }
+        return try await load(location: url)
+    }
+
+    func load(location: URL) async throws -> ResolvedSource {
+        if location.isFileURL {
+            do {
+                let data = try Data(contentsOf: location)
+                guard let text = String(data: data, encoding: .utf8) else {
+                    throw ResolutionFailure.invalid("Spinloop source is not UTF-8: \(location.path)")
+                }
+                return ResolvedSource(text: text, location: location)
+            } catch let error as ResolutionFailure {
+                throw error
+            } catch {
+                throw ResolutionFailure.invalid("cannot read \(location.path): \(error.localizedDescription)")
+            }
+        }
+        let (data, response) = try await session.data(from: location)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw ResolutionFailure.invalid("cannot fetch \(location.absoluteString) (HTTP \(status))")
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ResolutionFailure.invalid("Spinloop source is not UTF-8: \(location.absoluteString)")
+        }
+        return ResolvedSource(text: text, location: location)
+    }
+}
+
+private enum ResolutionFailure: Error, LocalizedError {
+    case invalid(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalid(let message): return message
+        }
+    }
+}
+
+private struct SpinloopSelection {
+    var provider = ""
+    var model = ""
+    var alias = ""
+    var context = ""
+    var parallel = ""
+    var preset = ""
+    var baseURL = ""
+    var parameters: [(key: String, value: String)] = []
+    var environment: [(key: String, value: String)] = []
+
+    static func parse(_ text: String) throws -> SpinloopSelection {
+        var selection = SpinloopSelection()
+        for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            let raw = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = stripComment(raw)
+            guard !text.isEmpty else { continue }
+            let fields = text.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard let keyword = fields.first else { continue }
+            let rawKeyword = keyword.uppercased()
+            let upper = ["BASE-URL": "BASEURL", "BASE_URL": "BASEURL", "URL": "BASEURL"][rawKeyword] ?? rawKeyword
+            let allowed = ["PROVIDER", "MODEL", "ALIAS", "CONTEXT", "OUTPUT", "PARALLEL", "BASEURL", "PRESET", "PARAM", "ENV"]
+            guard allowed.contains(upper) else {
+                throw ResolutionFailure.invalid("line \(index + 1): unknown Spinloop keyword \(keyword)")
+            }
+            if upper == "PARAM" || upper == "ENV" {
+                guard let remainder = remainder(after: keyword, in: text) else {
+                    throw ResolutionFailure.invalid("line \(index + 1): \(upper) needs a value")
+                }
+                if upper == "PARAM" {
+                    let parts = remainder.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                    let key = parts[0].trimmingCharacters(in: .whitespaces)
+                    guard !key.isEmpty, !key.contains(" "), !key.contains("\t") else {
+                        throw ResolutionFailure.invalid("line \(index + 1): PARAM needs a non-empty key")
+                    }
+                    let value = parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+                    selection.parameters.append((key, value))
+                } else {
+                    guard let separator = remainder.firstIndex(of: "=") else {
+                        throw ResolutionFailure.invalid("line \(index + 1): ENV needs KEY=VALUE")
+                    }
+                    let key = String(remainder[..<separator]).trimmingCharacters(in: .whitespaces)
+                    guard !key.isEmpty else {
+                        throw ResolutionFailure.invalid("line \(index + 1): ENV needs a non-empty key")
+                    }
+                    selection.environment.append((key, String(remainder[remainder.index(after: separator)...])))
+                }
+                continue
+            }
+            guard fields.count == 2 else {
+                throw ResolutionFailure.invalid("line \(index + 1): \(upper) takes one value")
+            }
+            let value = fields[1]
+            switch upper {
+            case "PROVIDER": selection.provider = value
+            case "MODEL": selection.model = value
+            case "ALIAS": selection.alias = value
+            case "CONTEXT": selection.context = value
+            case "PARALLEL": selection.parallel = value
+            case "BASEURL": selection.baseURL = value
+            case "PRESET": selection.preset = value
+            case "OUTPUT": break // OUTPUT is harness-only and is not a daemon deploy field.
+            default: break
+            }
+        }
+        guard !selection.provider.isEmpty else {
+            throw ResolutionFailure.invalid("Spinloop has no PROVIDER")
+        }
+        return selection
+    }
+
+    mutating func expandReferences(using variables: [String: String]) throws {
+        provider = try EnvironmentReferences.expand(provider, variables: variables)
+        model = try EnvironmentReferences.expand(model, variables: variables)
+        alias = try EnvironmentReferences.expand(alias, variables: variables)
+        context = try EnvironmentReferences.expand(context, variables: variables)
+        parallel = try EnvironmentReferences.expand(parallel, variables: variables)
+        preset = try EnvironmentReferences.expand(preset, variables: variables)
+        baseURL = try EnvironmentReferences.expand(baseURL, variables: variables)
+        parameters = try parameters.map { ( $0.key, try EnvironmentReferences.expand($0.value, variables: variables) ) }
+    }
+
+    private static func stripComment(_ text: String) -> String {
+        let characters = Array(text)
+        for index in characters.indices where characters[index] == "#" && (index == 0 || characters[index - 1] == " " || characters[index - 1] == "\t") {
+            return String(characters[..<index]).trimmingCharacters(in: .whitespaces)
+        }
+        return text
+    }
+
+    private static func remainder(after keyword: String, in text: String) -> String? {
+        guard let range = text.range(of: keyword) else { return nil }
+        let end = range.upperBound
+        guard end < text.endIndex, text[end] == " " || text[end] == "\t" else { return nil }
+        return String(text[end...]).trimmingCharacters(in: .whitespaces)
+    }
+}
+
+private enum EnvironmentReferences {
+    static func expand(_ value: String, variables: [String: String]) throws -> String {
+        let characters = Array(value)
+        var output = ""
+        var index = 0
+        while index < characters.count {
+            guard characters[index] == "$" else {
+                output.append(characters[index])
+                index += 1
+                continue
+            }
+            if index + 1 < characters.count, characters[index + 1] == "$" {
+                output.append("$")
+                index += 2
+                continue
+            }
+            if index + 1 < characters.count, characters[index + 1] == "{" {
+                guard let close = characters[index...].firstIndex(of: "}") else {
+                    throw ResolutionFailure.invalid("unterminated environment reference in \(value)")
+                }
+                let inner = String(characters[(index + 2)..<close])
+                let parts = inner.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                let name: String
+                let fallback: String
+                if parts.count == 2 {
+                    guard parts[1].hasPrefix("-") else {
+                        throw ResolutionFailure.invalid("unsupported environment reference ${\(inner)}")
+                    }
+                    name = parts[0]
+                    fallback = String(parts[1].dropFirst())
+                } else {
+                    name = inner
+                    fallback = ""
+                }
+                guard isValidName(name) else {
+                    throw ResolutionFailure.invalid("invalid environment reference ${\(inner)}")
+                }
+                if let variable = variables[name], !variable.isEmpty {
+                    output += variable
+                } else {
+                    output += fallback
+                }
+                index = close + 1
+                continue
+            }
+            if index + 1 < characters.count, isNameStart(characters[index + 1]) {
+                var end = index + 1
+                while end < characters.count, isNameCharacter(characters[end]) { end += 1 }
+                output += variables[String(characters[(index + 1)..<end])] ?? ""
+                index = end
+                continue
+            }
+            output.append("$")
+            index += 1
+        }
+        return output
+    }
+
+    private static func isValidName(_ name: String) -> Bool {
+        guard let first = name.first, isNameStart(first) else { return false }
+        return name.dropFirst().allSatisfy(isNameCharacter)
+    }
+
+    private static func isNameStart(_ character: Character) -> Bool {
+        character == "_" || character.isLetter
+    }
+
+    private static func isNameCharacter(_ character: Character) -> Bool {
+        isNameStart(character) || character.isNumber
+    }
+}
+
+private struct PresetParameter {
+    let key: String
+    let value: String
+}
+
+private struct PresetDocument {
+    var global: [PresetParameter] = []
+    var sections: [(name: String, parameters: [PresetParameter])] = []
+
+    static func parse(_ text: String) throws -> PresetDocument {
+        var document = PresetDocument()
+        var current: Int?
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let raw = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = stripComment(raw)
+            guard !text.isEmpty else { continue }
+            if text.hasPrefix("[") {
+                guard text.hasSuffix("]") else {
+                    throw ResolutionFailure.invalid("malformed preset section header \(text)")
+                }
+                let name = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty else { throw ResolutionFailure.invalid("preset has an empty section name") }
+                if name.lowercased() == "*" || name.lowercased() == "global" {
+                    current = nil
+                } else {
+                    document.sections.append((name, []))
+                    current = document.sections.count - 1
+                }
+                continue
+            }
+            guard let separator = text.firstIndex(where: { $0 == "=" || $0 == ":" }) else {
+                throw ResolutionFailure.invalid("expected preset key = value, got \(text)")
+            }
+            let key = String(text[..<separator]).trimmingCharacters(in: .whitespaces)
+            let value = String(text[text.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty else { throw ResolutionFailure.invalid("preset has an empty key") }
+            let parameter = PresetParameter(key: key, value: value)
+            if let current {
+                document.sections[current].parameters.append(parameter)
+            } else {
+                document.global.append(parameter)
+            }
+        }
+        return document
+    }
+
+    func select(_ alias: String) throws -> [PresetParameter] {
+        guard !sections.isEmpty else { throw ResolutionFailure.invalid("preset defines no model sections") }
+        if !alias.isEmpty, let section = sections.first(where: { $0.name.caseInsensitiveCompare(alias) == .orderedSame }) {
+            return section.parameters
+        }
+        if sections.count == 1 { return sections[0].parameters }
+        if alias.isEmpty {
+            throw ResolutionFailure.invalid("preset defines \(sections.count) models; set ALIAS to choose one")
+        }
+        throw ResolutionFailure.invalid("preset has no [\(alias)] section")
+    }
+
+    private static func stripComment(_ text: String) -> String {
+        let characters = Array(text)
+        for index in characters.indices where (characters[index] == "#" || characters[index] == ";") && (index == 0 || characters[index - 1] == " " || characters[index - 1] == "\t") {
+            return String(characters[..<index]).trimmingCharacters(in: .whitespaces)
+        }
+        return text
+    }
+}
+
+private struct DeployConfigDerivation {
+    let selection: SpinloopSelection
+    let source: ResolvedSource
+    let variables: [String: String]
+    let session: URLSession
+
+    func makeRequest() async throws -> StartRequest {
+        let runner: String
+        switch selection.provider {
+        case "llamacpp", "vllm", "mtplx": runner = selection.provider
+        default:
+            throw ResolutionFailure.invalid("PROVIDER \(selection.provider) is not supported by the daemon deploy config")
+        }
+
+        var global: [PresetParameter] = []
+        var section: [PresetParameter] = []
+        if !selection.preset.isEmpty {
+            let location = try presetLocation(selection.preset, source: source)
+            let presetSource = try await SourceLoader(session: session).load(location: location)
+            let document = try PresetDocument.parse(presetSource.text)
+            global = try document.global.map { try expand($0) }
+            section = try document.select(selection.alias).map { try expand($0) }
+        }
+        // Spinloop PARAM values were expanded once with the layered
+        // environment above; expanding them again would reinterpret a literal
+        // dollar produced by `$$`.
+        let parameters = selection.parameters.map { PresetParameter(key: $0.key, value: $0.value) }
+
+        var model = selection.model
+        if model.isEmpty {
+            model = parameterModel(parameters, runner: runner) ?? ""
+        }
+        if model.isEmpty {
+            let key = runner == "mtplx" ? "model" : "hf"
+            model = presetValue(key, layers: [global, section])
+        }
+        guard !model.isEmpty else {
+            throw ResolutionFailure.invalid("nothing to deploy: set MODEL or a model PARAM in \(source.location.path)")
+        }
+        let modelParts = model.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let modelID = modelParts[0]
+        let quant = modelParts.count == 2 ? modelParts[1] : ""
+
+        var context = selection.context
+        if context.isEmpty {
+            let key = runner == "mtplx" ? "context-window" : "ctx-size"
+            context = presetValue(key, layers: [global, section, parameters])
+        }
+        let contextSize = try context.isEmpty ? nil : Self.parseContext(context)
+        var parallel = selection.parallel
+        if parallel.isEmpty {
+            let key: String
+            switch runner {
+            case "llamacpp": key = "parallel"
+            case "vllm": key = "max-num-seqs"
+            default: key = "max-active-requests"
+            }
+            parallel = presetValue(key, layers: [global, section, parameters])
+        }
+        let parallelCount = try parallel.isEmpty ? nil : Self.parseParallel(parallel)
+        let servedName = selection.alias.isEmpty ? modelID : selection.alias
+
+        var layers = [global, section, parameters].map { layer in
+            layer.filter { !Self.nodeOwned($0.key) }
+        }
+        if !selection.baseURL.isEmpty {
+            layers.append(try Self.bindParameters(selection.baseURL))
+        }
+        let serveArgs = Self.flags(layers, runner: runner)
+        return StartRequest(
+            runner: runner,
+            modelId: modelID,
+            quant: quant.isEmpty ? nil : quant,
+            contextSize: contextSize,
+            parallel: parallelCount,
+            servedModelName: servedName,
+            serveArgs: serveArgs,
+            companions: nil,
+            spinloopVersion: nil,
+            instanceType: nil,
+            engineApiKey: nil
+        )
+    }
+
+    private func expand(_ parameter: PresetParameter) throws -> PresetParameter {
+        PresetParameter(key: parameter.key, value: try EnvironmentReferences.expand(parameter.value, variables: variables))
+    }
+
+    private func presetLocation(_ value: String, source: ResolvedSource) throws -> URL {
+        if let components = URLComponents(string: value), let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            guard let url = components.url else { throw ResolutionFailure.invalid("invalid preset URL \(value)") }
+            return url
+        }
+        if source.location.isFileURL {
+            return source.location.deletingLastPathComponent().appendingPathComponent(value)
+        }
+        guard let url = URL(string: value, relativeTo: source.location)?.absoluteURL else {
+            throw ResolutionFailure.invalid("invalid preset reference \(value)")
+        }
+        return url
+    }
+
+    private func parameterModel(_ parameters: [PresetParameter], runner: String) -> String? {
+        let flags: [String]
+        switch runner {
+        case "llamacpp": flags = ["hf-repo", "model", "hf-file"]
+        case "mtplx": flags = ["model"]
+        default: flags = []
+        }
+        var result: String?
+        for parameter in parameters {
+            let key = Self.canonical(parameter.key, runner: runner)
+            if flags.contains(key), !parameter.value.trimmingCharacters(in: .whitespaces).isEmpty {
+                result = parameter.value
+            }
+        }
+        return result
+    }
+
+    private func presetValue(_ key: String, layers: [[PresetParameter]]) -> String {
+        let wanted = Self.canonical(key, runner: "llamacpp")
+        var value = ""
+        for layer in layers {
+            for parameter in layer where Self.canonical(parameter.key, runner: "llamacpp") == wanted {
+                value = parameter.value
+            }
+        }
+        return value
+    }
+
+    private static func nodeOwned(_ key: String) -> Bool {
+        let name = canonical(key, runner: "llamacpp")
+        if ["host", "port", "spec-draft-model", "mmproj"].contains(name) { return false }
+        let owned: Set<String> = [
+            "model", "model-url", "hf-repo", "hf-file", "hf-token", "api-key", "api-key-file",
+            "ctx-size", "alias", "metrics", "model-id", "context-window", "max-active-requests",
+            "parallel", "max-num-seqs", "max-concurrent-requests"
+        ]
+        return owned.contains(name)
+    }
+
+    private static func flags(_ layers: [[PresetParameter]], runner: String) -> [String] {
+        var merged: [PresetParameter] = []
+        var indices: [String: Int] = [:]
+        for layer in layers {
+            for parameter in layer {
+                let key = canonical(parameter.key, runner: runner)
+                if let index = indices[key] {
+                    merged[index] = parameter
+                } else {
+                    indices[key] = merged.count
+                    merged.append(parameter)
+                }
+            }
+        }
+        let boolean: Set<String> = [
+            "mmap", "no-mmap", "jinja", "kv-unified", "spec-default", "cont-batching", "no-cont-batching",
+            "mlock", "embedding", "embeddings", "verbose", "cpu-moe", "color", "mmproj-auto", "no-mmproj",
+            "api-only", "disable-tools", "enable-tools", "silent", "yes", "load-in-4bit", "no-load-in-4bit",
+            "tensor-parallel", "no-tensor-parallel", "cloudflare", "no-cloudflare", "secure", "no-secure"
+        ]
+        var result: [String] = []
+        for parameter in merged {
+            let name = canonical(parameter.key, runner: runner)
+            let flag = name.count == 1 ? "-\(name)" : "--\(name)"
+            let value = parameter.value.trimmingCharacters(in: .whitespaces)
+            if boolean.contains(name) {
+                if !["0", "false", "off", "no"].contains(value.lowercased()) { result.append(flag) }
+            } else {
+                result.append(flag)
+                if !value.isEmpty { result.append(value) }
+            }
+        }
+        return result
+    }
+
+    private static func canonical(_ key: String, runner: String) -> String {
+        let name = key.trimmingCharacters(in: .whitespaces).lowercased()
+        guard runner == "llamacpp" else { return name }
+        let aliases = [
+            "hf": "hf-repo", "hfr": "hf-repo", "hff": "hf-file", "hft": "hf-token",
+            "ngl": "n-gpu-layers", "fa": "flash-attn", "ctk": "cache-type-k", "ctv": "cache-type-v",
+            "ub": "ubatch-size", "np": "parallel", "ns": "sequences", "cb": "cont-batching",
+            "dt": "defrag-thold", "dev": "device", "ot": "override-tensor", "sm": "split-mode",
+            "ts": "tensor-split", "mg": "main-gpu", "mm": "mmproj", "mmu": "mmproj-url",
+            "mu": "model-url", "tb": "threads-batch", "to": "timeout", "kvu": "kv-unified",
+            "md": "spec-draft-model", "model-draft": "spec-draft-model", "hfd": "spec-draft-hf",
+            "hfrd": "spec-draft-hf", "hf-repo-draft": "spec-draft-hf", "ngld": "spec-draft-ngl",
+            "gpu-layers-draft": "spec-draft-ngl", "n-gpu-layers-draft": "spec-draft-ngl",
+            "t": "threads", "c": "ctx-size", "n": "n-predict", "b": "batch-size", "s": "seed",
+            "m": "model", "a": "alias", "v": "verbose", "p": "prompt"
+        ]
+        return aliases[name] ?? name
+    }
+
+    private static func parseContext(_ value: String) throws -> Int {
+        var text = value.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        text = text.replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "_", with: "").replacingOccurrences(of: " ", with: "")
+        for suffix in ["tokens", "token", "toks", "tok"] where text.hasSuffix(suffix) {
+            text = String(text.dropLast(suffix.count))
+            break
+        }
+        var multiplier = 1.0
+        if let last = text.last {
+            switch last {
+            case "k": multiplier = 1_000; text = String(text.dropLast())
+            case "m": multiplier = 1_000_000; text = String(text.dropLast())
+            case "g", "b": multiplier = 1_000_000_000; text = String(text.dropLast())
+            case "t": multiplier = 1_000_000_000_000; text = String(text.dropLast())
+            default: break
+            }
+        }
+        guard let number = Double(text), number * multiplier >= 1 else {
+            throw ResolutionFailure.invalid("invalid context size \(value)")
+        }
+        return Int(number * multiplier)
+    }
+
+    private static func parseParallel(_ value: String) throws -> Int {
+        guard let count = Int(value.trimmingCharacters(in: .whitespaces)), count > 0 else {
+            throw ResolutionFailure.invalid("invalid PARALLEL \(value): must be a positive integer")
+        }
+        return count
+    }
+
+    private static func bindParameters(_ raw: String) throws -> [PresetParameter] {
+        let value = raw.contains("://") ? raw : "http://\(raw)"
+        guard let components = URLComponents(string: value), let host = components.host else {
+            throw ResolutionFailure.invalid("invalid BASEURL \(raw)")
+        }
+        var result = [PresetParameter(key: "host", value: host)]
+        if let port = components.port { result.append(PresetParameter(key: "port", value: String(port))) }
+        return result
+    }
+}

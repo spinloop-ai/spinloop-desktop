@@ -13,6 +13,10 @@ The application SHALL be distributed as a macOS `.app` bundle with `LSUIElement`
 - **WHEN** the application bundle is built and its `Info.plist` is inspected
 - **THEN** the bundle contains `LSUIElement` with the value `true`
 
+#### Scenario: Tagged release artifact
+- **WHEN** a tagged release is published
+- **THEN** CI builds the `.app` bundle and attaches a reproducible zip archive containing it to the GitHub release
+
 ### Requirement: Menu-bar template icon
 The application SHALL use a Spinloop template icon that follows macOS Human Interface Guidelines for menu-bar extras, including template rendering, small-size legibility, and an accessible name.
 
@@ -29,7 +33,11 @@ The application SHALL use the daemon OpenAPI specification vendored at `macos/Co
 
 #### Scenario: Contract drift is visible
 - **WHEN** the vendored contract no longer defines a route or payload used by the app
-- **THEN** the contract test fails and CI reports the drift
+- **THEN** the parsed contract test fails and CI reports the drift
+
+#### Scenario: Contract structure is validated
+- **WHEN** the contract test reads the vendored YAML
+- **THEN** it validates operations, request/response schema references, and flattened schema properties rather than searching for substrings
 
 ### Requirement: Running-engine statistics
 The application SHALL display daemon engine state and available status and metrics statistics, including model or runner identity, uptime, and available engine and host figures.
@@ -68,6 +76,10 @@ The application SHALL support an explicitly configured Spinloop CLI path and kno
 - **WHEN** no configured or known CLI can be located
 - **THEN** the application reports an actionable discovery error
 
+#### Scenario: PATH fallback
+- **WHEN** no explicit or known CLI is available and `PATH` contains directories
+- **THEN** the application appends `spinloop` to each entry and accepts only a regular executable file, rejecting directories and non-executable files
+
 ### Requirement: Explicit configuration discovery
 The application SHALL support an explicitly configured Spinloop configuration directory and honor `SPINLOOP_CONFIG_DIR`, `XDG_CONFIG_HOME`, and the home-directory fallback used by Spinloop's machine-local configuration.
 
@@ -79,8 +91,19 @@ The application SHALL support an explicitly configured Spinloop configuration di
 - **WHEN** configuration discovery is performed with Spinloop's environment variables
 - **THEN** it preserves the explicit app override, `SPINLOOP_CONFIG_DIR`, `XDG_CONFIG_HOME`, and home-directory resolution order
 
-### Requirement: Safe engine starting and stopping
-The application SHALL never stop all engines by default and SHALL require a non-empty `instanceId` or an explicit user-confirmed `all:true` request for a stop operation. Start actions SHALL use the discovered CLI and an explicit alias; they SHALL NOT implicitly stop or replace another engine.
+### Requirement: Safe engine starting
+Start actions SHALL use the discovered CLI and an explicit machine-local alias, validate the alias with a CLI dry run, derive a complete deploy config, and send it to `POST /v1/start` on the configured daemon URL. They SHALL retain the returned `instanceId`, propagate resolution, process, HTTP, and exit failures, and SHALL NOT launch a foreground `serve --api` process or implicitly stop or replace another engine.
+
+#### Scenario: Alias start reaches the daemon
+- **WHEN** a user starts a registered alias
+- **THEN** the application sends the resolved deploy config to the configured daemon's `/v1/start` endpoint and handles the returned `instanceId`
+
+#### Scenario: Alias start fails closed
+- **WHEN** alias resolution, CLI execution, process exit, or the daemon start request fails
+- **THEN** the application reports the error and does not report a successful start
+
+### Requirement: Safe engine stopping
+The application SHALL never stop all engines by default and SHALL require a non-empty `instanceId` or an explicit user-confirmed `all:true` request for a stop operation.
 
 #### Scenario: Stop without an identifier
 - **WHEN** a user requests stop without an instance ID or explicit all-engine confirmation
