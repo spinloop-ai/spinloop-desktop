@@ -132,8 +132,12 @@ public enum CLIDiscovery {
     }
 
     private static func isExecutable(_ fileManager: FileManager, atPath path: String) -> Bool {
-        guard fileManager.isExecutableFile(atPath: path) else { return false }
-        guard let attributes = try? fileManager.attributesOfItem(atPath: path) else { return false }
+        // Homebrew and user-local installations commonly symlink the CLI.
+        // Validate the resolved target, while still rejecting directories and
+        // non-executable files.
+        let resolvedPath = (path as NSString).resolvingSymlinksInPath
+        guard fileManager.isExecutableFile(atPath: resolvedPath) else { return false }
+        guard let attributes = try? fileManager.attributesOfItem(atPath: resolvedPath) else { return false }
         return (attributes[.type] as? FileAttributeType) == .typeRegular
     }
 }

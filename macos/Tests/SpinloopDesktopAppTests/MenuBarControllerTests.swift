@@ -211,7 +211,7 @@ final class MenuBarControllerTests: XCTestCase {
 
     func testAliasStartTracksInstanceAndSurfacesFailure() async throws {
         let (controller, _, starter, defaults) = makeController()
-        defaults.set("/bin/true", forKey: AppSettings.cliPathKey)
+        defaults.set("/usr/bin/true", forKey: AppSettings.cliPathKey)
         defaults.set("/tmp", forKey: AppSettings.configDirectoryKey)
         let alias = Alias(name: "registered", reference: "/tmp/Spinloop")
         await controller.startAlias(alias).value

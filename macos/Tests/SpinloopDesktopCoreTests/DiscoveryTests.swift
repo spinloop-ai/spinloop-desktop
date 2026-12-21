@@ -117,6 +117,21 @@ final class DiscoveryTests: XCTestCase {
         }
     }
 
+    func testExecutableSymlinkIsAcceptedButDirectorySymlinkIsRejected() throws {
+        let executable = temporaryDirectory.appendingPathComponent("spinloop-target")
+        XCTAssertTrue(FileManager.default.createFile(atPath: executable.path, contents: Data("#!/bin/sh\nexit 0\n".utf8)))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let link = temporaryDirectory.appendingPathComponent("spinloop-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: executable)
+        XCTAssertEqual(try CLIDiscovery.resolve(explicit: link.path, environment: [:], home: "/none").path, link.path)
+
+        let directoryLink = temporaryDirectory.appendingPathComponent("spinloop-directory-link")
+        try FileManager.default.createSymbolicLink(at: directoryLink, withDestinationURL: temporaryDirectory)
+        XCTAssertThrowsError(try CLIDiscovery.resolve(explicit: directoryLink.path, environment: [:], home: "/none")) { error in
+            XCTAssertEqual(error as? DiscoveryError, .cliNotExecutable(directoryLink.path))
+        }
+    }
+
     func testProcessExecutorDrainsLargeStdoutAndStderr() async throws {
         let cli = temporaryDirectory.appendingPathComponent("spinloop-loud")
         let script = "#!/bin/sh\n/bin/dd if=/dev/zero bs=1048576 count=1 2>/dev/null\n/bin/dd if=/dev/zero bs=1048576 count=1 1>&2 2>/dev/null\n"
