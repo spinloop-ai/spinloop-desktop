@@ -102,6 +102,32 @@ Start actions SHALL use the discovered CLI and an explicit machine-local alias, 
 - **WHEN** alias resolution, CLI execution, process exit, or the daemon start request fails
 - **THEN** the application reports the error and does not report a successful start
 
+### Requirement: Credential-safe alias resolution
+The application SHALL preserve supported credential semantics without silently dropping credentials or exposing secrets. It SHALL map supported literal engine API keys to `engineApiKey`, preserve key-file paths, and reject Hugging Face tokens or unsupported credential forms without sending a request or including secret values in errors.
+
+#### Scenario: Engine API key
+- **WHEN** a supported alias configuration contains a literal engine `api-key`
+- **THEN** the start request carries that value in `engineApiKey` and does not duplicate it in `serveArgs`
+
+#### Scenario: Hugging Face token
+- **WHEN** an alias configuration contains `hf-token` or its supported short alias
+- **THEN** resolution fails closed, no start request is sent, and the error does not contain the token
+
+### Requirement: Alias source fidelity
+The application SHALL resolve preset paths and environment layers like Spinloop and render flags using each runner's own dialect.
+
+#### Scenario: Absolute and relative presets
+- **WHEN** a Spinloop names an absolute preset or a relative preset
+- **THEN** the absolute path is used unchanged and the relative path resolves beside the Spinloop source
+
+#### Scenario: Environment precedence
+- **WHEN** process environment, `.env`, and Spinloop `ENV` values differ
+- **THEN** process values win over `.env`, `.env` fills gaps, and Spinloop `ENV` overrides both
+
+#### Scenario: Runner boolean values
+- **WHEN** vLLM or MTPLX configuration contains a value such as `verbose=false`
+- **THEN** the flag and value are rendered using that runner's dialect rather than llama.cpp's bare-boolean rules
+
 ### Requirement: Safe engine stopping
 The application SHALL never stop all engines by default and SHALL require a non-empty `instanceId` or an explicit user-confirmed `all:true` request for a stop operation.
 

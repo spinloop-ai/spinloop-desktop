@@ -44,6 +44,9 @@ public struct SpinloopAliasResolver: AliasResolving {
         )
         guard result.status == 0 else {
             let message = result.standardError.isEmpty ? result.standardOutput : result.standardError
+            if ["--api-key", "--hf-token", "-hft"].contains(where: { message.contains($0) }) {
+                throw DiscoveryError.cliFailed("CLI dry run failed (exit status \(result.status)); credential-bearing output was withheld")
+            }
             throw DiscoveryError.cliFailed(message.isEmpty ? "exit status \(result.status)" : message)
         }
 
@@ -65,6 +68,7 @@ public struct SpinloopAliasResolver: AliasResolving {
                 let dotEnv = source.location.deletingLastPathComponent().appendingPathComponent(".env")
                 if FileManager.default.fileExists(atPath: dotEnv.path) {
                     let contents = try String(contentsOf: dotEnv, encoding: .utf8)
+                    var dotEnvValues: [String: String] = [:]
                     for line in contents.split(separator: "\n", omittingEmptySubsequences: false) {
                         let text = line.trimmingCharacters(in: .whitespaces)
                         guard !text.isEmpty, !text.hasPrefix("#") else { continue }
@@ -72,10 +76,17 @@ public struct SpinloopAliasResolver: AliasResolving {
                         guard let separator = entry.firstIndex(of: "=") else { continue }
                         let key = String(entry[..<separator]).trimmingCharacters(in: .whitespaces)
                         var value = String(entry[entry.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
-                        if value.count >= 2, (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
-                            value = String(value.dropFirst().dropLast())
-                        }
-                        variables[key] = try EnvironmentReferences.expand(value, variables: variables)
+                        value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                        guard !key.isEmpty, !value.isEmpty else { continue }
+                        // Parse the whole file first so the last repeated key
+                        // wins, just as Spinloop's ParseEnvFile does.
+                        dotEnvValues[key] = value
+                    }
+                    // .env fills gaps only. A non-empty process environment
+                    // value wins; Spinloop ENV instructions are applied below
+                    // and override both sources.
+                    for (key, value) in dotEnvValues where variables[key] == nil || variables[key] == "" {
+                        variables[key] = value
                     }
                 }
             }
@@ -440,7 +451,7 @@ private struct DeployConfigDerivation {
         }
         if model.isEmpty {
             let key = runner == "mtplx" ? "model" : "hf"
-            model = presetValue(key, layers: [global, section])
+            model = presetValue(key, layers: [global, section], runner: runner)
         }
         guard !model.isEmpty else {
             throw ResolutionFailure.invalid("nothing to deploy: set MODEL or a model PARAM in \(source.location.path)")
@@ -452,7 +463,7 @@ private struct DeployConfigDerivation {
         var context = selection.context
         if context.isEmpty {
             let key = runner == "mtplx" ? "context-window" : "ctx-size"
-            context = presetValue(key, layers: [global, section, parameters])
+            context = presetValue(key, layers: [global, section, parameters], runner: runner)
         }
         let contextSize = try context.isEmpty ? nil : Self.parseContext(context)
         var parallel = selection.parallel
@@ -463,18 +474,18 @@ private struct DeployConfigDerivation {
             case "vllm": key = "max-num-seqs"
             default: key = "max-active-requests"
             }
-            parallel = presetValue(key, layers: [global, section, parameters])
+            parallel = presetValue(key, layers: [global, section, parameters], runner: runner)
         }
         let parallelCount = try parallel.isEmpty ? nil : Self.parseParallel(parallel)
         let servedName = selection.alias.isEmpty ? modelID : selection.alias
 
         var layers = [global, section, parameters].map { layer in
-            layer.filter { !Self.nodeOwned($0.key) }
+            layer.filter { !Self.nodeOwned($0.key, runner: runner) }
         }
         if !selection.baseURL.isEmpty {
             layers.append(try Self.bindParameters(selection.baseURL))
         }
-        let serveArgs = Self.flags(layers, runner: runner)
+        let (serveArgs, engineApiKey) = try Self.flagsPreservingCredentials(layers, runner: runner)
         return StartRequest(
             runner: runner,
             modelId: modelID,
@@ -486,7 +497,7 @@ private struct DeployConfigDerivation {
             companions: nil,
             spinloopVersion: nil,
             instanceType: nil,
-            engineApiKey: nil
+            engineApiKey: engineApiKey
         )
     }
 
@@ -498,6 +509,9 @@ private struct DeployConfigDerivation {
         if let components = URLComponents(string: value), let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https" {
             guard let url = components.url else { throw ResolutionFailure.invalid("invalid preset URL \(value)") }
             return url
+        }
+        if (value as NSString).isAbsolutePath {
+            return URL(fileURLWithPath: value)
         }
         if source.location.isFileURL {
             return source.location.deletingLastPathComponent().appendingPathComponent(value)
@@ -525,29 +539,80 @@ private struct DeployConfigDerivation {
         return result
     }
 
-    private func presetValue(_ key: String, layers: [[PresetParameter]]) -> String {
-        let wanted = Self.canonical(key, runner: "llamacpp")
+    private func presetValue(_ key: String, layers: [[PresetParameter]], runner: String) -> String {
+        let wanted = Self.canonical(key, runner: runner)
         var value = ""
         for layer in layers {
-            for parameter in layer where Self.canonical(parameter.key, runner: "llamacpp") == wanted {
+            for parameter in layer where Self.canonical(parameter.key, runner: runner) == wanted {
                 value = parameter.value
             }
         }
         return value
     }
 
-    private static func nodeOwned(_ key: String) -> Bool {
-        let name = canonical(key, runner: "llamacpp")
+    private static func nodeOwned(_ key: String, runner: String) -> Bool {
+        let name = canonical(key, runner: runner)
         if ["host", "port", "spec-draft-model", "mmproj"].contains(name) { return false }
+        // vLLM takes its model positionally, but its deployment preset still
+        // uses `hf` as the model key. Do not also pass that key as a raw flag.
+        if runner == "vllm" && name == "hf" { return true }
         let owned: Set<String> = [
-            "model", "model-url", "hf-repo", "hf-file", "hf-token", "api-key", "api-key-file",
+            "model", "model-url", "hf-repo", "hf-file",
             "ctx-size", "alias", "metrics", "model-id", "context-window", "max-active-requests",
             "parallel", "max-num-seqs", "max-concurrent-requests"
         ]
         return owned.contains(name)
     }
 
-    private static func flags(_ layers: [[PresetParameter]], runner: String) -> [String] {
+    /// Applies credential semantics before rendering serve arguments. A literal
+    /// engine API key is carried in StartRequest.engineApiKey so the daemon can
+    /// use its private key-file mechanism. A key-file *path* is not a secret and
+    /// remains in serveArgs for runners that support it. Hugging Face tokens and
+    /// unsupported credential forms fail closed without including their values
+    /// in an error or sending a request.
+    private static func flagsPreservingCredentials(_ layers: [[PresetParameter]], runner: String) throws -> (serveArgs: [String], engineApiKey: String?) {
+        let merged = mergedParameters(layers, runner: runner)
+        var retained: [PresetParameter] = []
+        var engineApiKey: String?
+        var apiKeyFile: String?
+        for parameter in merged {
+            let name = canonical(parameter.key, runner: runner)
+            let value = parameter.value.trimmingCharacters(in: .whitespaces)
+            switch name {
+            case "hf-token":
+                throw ResolutionFailure.invalid("hf-token is a credential and cannot be represented safely in a daemon start request; remove it or use the daemon's supported credential mechanism")
+            case "api-key":
+                guard !value.isEmpty else {
+                    throw ResolutionFailure.invalid("api-key has no value; provide a key through the daemon's supported credential mechanism")
+                }
+                guard supportsDaemonKeyFile(runner) else {
+                    throw ResolutionFailure.invalid("api-key cannot be represented safely for runner \(runner); use a runner with daemon key-file support")
+                }
+                engineApiKey = value
+            case "api-key-file":
+                guard !value.isEmpty else {
+                    throw ResolutionFailure.invalid("api-key-file has an empty path")
+                }
+                guard supportsDaemonKeyFile(runner) else {
+                    throw ResolutionFailure.invalid("api-key-file cannot be represented safely for runner \(runner); use a runner with daemon key-file support")
+                }
+                apiKeyFile = value
+                retained.append(PresetParameter(key: parameter.key, value: value))
+            default:
+                retained.append(parameter)
+            }
+        }
+        if engineApiKey != nil && apiKeyFile != nil {
+            throw ResolutionFailure.invalid("api-key and api-key-file are both set; choose exactly one credential mechanism")
+        }
+        return (renderFlags(retained, runner: runner), engineApiKey)
+    }
+
+    private static func supportsDaemonKeyFile(_ runner: String) -> Bool {
+        runner == "llamacpp" || runner == "mtplx"
+    }
+
+    private static func mergedParameters(_ layers: [[PresetParameter]], runner: String) -> [PresetParameter] {
         var merged: [PresetParameter] = []
         var indices: [String: Int] = [:]
         for layer in layers {
@@ -561,12 +626,16 @@ private struct DeployConfigDerivation {
                 }
             }
         }
-        let boolean: Set<String> = [
+        return merged
+    }
+
+    private static func renderFlags(_ merged: [PresetParameter], runner: String) -> [String] {
+        // Only llama.cpp's dialect treats these as bare booleans. vLLM and
+        // MTPLX use long-form flags with values, including verbose=false.
+        let boolean: Set<String> = runner == "llamacpp" ? [
             "mmap", "no-mmap", "jinja", "kv-unified", "spec-default", "cont-batching", "no-cont-batching",
-            "mlock", "embedding", "embeddings", "verbose", "cpu-moe", "color", "mmproj-auto", "no-mmproj",
-            "api-only", "disable-tools", "enable-tools", "silent", "yes", "load-in-4bit", "no-load-in-4bit",
-            "tensor-parallel", "no-tensor-parallel", "cloudflare", "no-cloudflare", "secure", "no-secure"
-        ]
+            "mlock", "embedding", "embeddings", "verbose", "cpu-moe", "color", "mmproj-auto", "no-mmproj"
+        ] : []
         var result: [String] = []
         for parameter in merged {
             let name = canonical(parameter.key, runner: runner)

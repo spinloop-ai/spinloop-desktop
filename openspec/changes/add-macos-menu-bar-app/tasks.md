@@ -37,3 +37,10 @@
 - [x] 7.1 Drain CLI stdout/stderr concurrently and move blocking process work off the main actor; verify large-pipe-output tests complete without deadlock and the menu remains responsive.
 - [x] 7.2 Build and attach a reproducible `.app` zip to tagged GitHub releases, inspect the bundle/archive in CI, and allow an initial release without an existing changelog entry.
 - [x] 7.3 Run Swift release hooks from `macos/` using `macos/Package.swift`; remove stale retired-route descriptions and align the README refresh description with list-instances plus per-instance metrics behaviour.
+
+## 8. Alias resolution review fixes
+
+- [x] 8.1 Preserve supported engine API-key and key-file semantics without discarding credentials or exposing secrets; fail closed for Hugging Face tokens and unsupported credential forms, with request-body and no-request tests.
+- [x] 8.2 Resolve absolute preset paths absolutely and relative paths beside the Spinloop; add absolute and relative preset tests.
+- [x] 8.3 Match Spinloop environment precedence (process environment over `.env`, with Spinloop `ENV` last) and test model, quant, context, and serve-argument changes.
+- [x] 8.4 Use runner-specific canonical and boolean dialect behaviour; verify llama.cpp, vLLM, and MTPLX rendering for true and false values.
