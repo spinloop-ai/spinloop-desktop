@@ -14,6 +14,24 @@ private struct ResolverCLIExecutor: CLIExecutor {
     }
 }
 
+private final class RecordingResolverCLIExecutor: CLIExecutor, @unchecked Sendable {
+    private let lock = NSLock()
+    private var environments: [[String: String]] = []
+
+    func execute(executable: URL, arguments: [String], environment: [String: String]) async throws -> CLIResult {
+        lock.lock()
+        environments.append(environment)
+        lock.unlock()
+        return CLIResult(status: 0)
+    }
+
+    var recordedEnvironments: [[String: String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return environments
+    }
+}
+
 final class SpinloopAliasResolverTests: XCTestCase {
     private var temporaryDirectory: URL!
 
@@ -81,29 +99,31 @@ final class SpinloopAliasResolverTests: XCTestCase {
     }
 
     func testHuggingFaceTokenFailsClosedWithoutRequestOrSecretInError() async throws {
-        for parameter in ["hf-token", "hft"] {
-            let source = try writeSource("PROVIDER llamacpp\nMODEL org/model\nPARAM \(parameter) = hf-secret-placeholder\n")
-            let transport = FakeTransport { request in self.response(request) }
-            let starter = DaemonAliasStarter(
-                resolver: SpinloopAliasResolver(executor: ResolverCLIExecutor()),
-                transport: transport
-            )
-            var caught: Error?
-            do {
-                _ = try await starter.start(
-                    alias: Alias(name: "registered", reference: source.path),
-                    cli: URL(fileURLWithPath: "/fake/spinloop"),
-                    configDirectory: temporaryDirectory.path,
-                    daemonURL: URL(string: "http://127.0.0.1:4599")!,
-                    environment: [:]
+        for provider in ["llamacpp", "vllm", "mtplx"] {
+            for parameter in ["hf-token", "hft"] {
+                let source = try writeSource("PROVIDER \(provider)\nMODEL org/model\nPARAM \(parameter) = hf-secret-placeholder\n")
+                let transport = FakeTransport { request in self.response(request) }
+                let starter = DaemonAliasStarter(
+                    resolver: SpinloopAliasResolver(executor: ResolverCLIExecutor()),
+                    transport: transport
                 )
-            } catch {
-                caught = error
+                var caught: Error?
+                do {
+                    _ = try await starter.start(
+                        alias: Alias(name: "registered", reference: source.path),
+                        cli: URL(fileURLWithPath: "/fake/spinloop"),
+                        configDirectory: temporaryDirectory.path,
+                        daemonURL: URL(string: "http://127.0.0.1:4599")!,
+                        environment: [:]
+                    )
+                } catch {
+                    caught = error
+                }
+                XCTAssertTrue(caught != nil, "credential was not rejected for \(provider) \(parameter)")
+                XCTAssertTrue(caught?.localizedDescription.contains("hf-token") == true)
+                XCTAssertFalse(caught?.localizedDescription.contains("hf-secret-placeholder") == true)
+                XCTAssertTrue(transport.requests.isEmpty, "credential failure must not send a start request for \(provider) \(parameter)")
             }
-            XCTAssertTrue(caught != nil, "credential was not rejected for \(parameter)")
-            XCTAssertTrue(caught?.localizedDescription.contains("hf-token") == true)
-            XCTAssertFalse(caught?.localizedDescription.contains("hf-secret-placeholder") == true)
-            XCTAssertTrue(transport.requests.isEmpty, "credential failure must not send a start request")
         }
     }
 
@@ -141,6 +161,57 @@ final class SpinloopAliasResolverTests: XCTestCase {
         XCTAssertTrue(caught != nil)
         XCTAssertTrue(caught?.localizedDescription.contains("withheld") == true)
         XCTAssertFalse(caught?.localizedDescription.contains("cli-secret-placeholder") == true)
+    }
+
+    func testProductionProcessFailureWithholdsCredentialOutput() async throws {
+        let cases = [
+            (parameter: "api-key", stream: "stdout"),
+            (parameter: "hft", stream: "stderr")
+        ]
+        for testCase in cases {
+            let source = try writeSource("PROVIDER llamacpp\nMODEL org/model\nPARAM \(testCase.parameter) = production-secret-placeholder\n")
+            let cli = temporaryDirectory.appendingPathComponent("spinloop-\(testCase.stream)-failure")
+            let redirection = testCase.stream == "stderr" ? " >&2" : ""
+            let script = "#!/bin/sh\nprintf '%s\\n' 'production-secret-placeholder'\(redirection)\nexit 7\n"
+            try Data(script.utf8).write(to: cli)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+            var caught: Error?
+            do {
+                _ = try await SpinloopAliasResolver().resolve(
+                    alias: Alias(name: "registered", reference: source.path),
+                    cli: cli,
+                    configDirectory: temporaryDirectory.path,
+                    environment: ["PATH": "/bin:/usr/bin"]
+                )
+            } catch {
+                caught = error
+            }
+            XCTAssertTrue(caught != nil, "production CLI failure was not propagated for \(testCase.stream)")
+            XCTAssertTrue(caught?.localizedDescription.contains("withheld") == true)
+            XCTAssertFalse(caught?.localizedDescription.contains("production-secret-placeholder") == true)
+        }
+    }
+
+    func testSensitiveEnvironmentFailureDoesNotExposeSecret() async throws {
+        let source = try writeSource("PROVIDER llamacpp\nMODEL org/model\n")
+        let cli = temporaryDirectory.appendingPathComponent("spinloop-sensitive-environment-failure")
+        let script = "#!/bin/sh\nprintf '%s\\n' 'production-secret-placeholder'\nexit 7\n"
+        try Data(script.utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        var caught: Error?
+        do {
+            _ = try await SpinloopAliasResolver().resolve(
+                alias: Alias(name: "registered", reference: source.path),
+                cli: cli,
+                configDirectory: temporaryDirectory.path,
+                environment: ["PATH": "/bin:/usr/bin", "SPINLOOP_API_TOKEN": "production-secret-placeholder"]
+            )
+        } catch {
+            caught = error
+        }
+        XCTAssertTrue(caught != nil)
+        XCTAssertTrue(caught?.localizedDescription.contains("withheld") == true)
+        XCTAssertFalse(caught?.localizedDescription.contains("production-secret-placeholder") == true)
     }
 
     func testAbsolutePresetPathIsUsedAbsolutely() async throws {
@@ -185,6 +256,35 @@ final class SpinloopAliasResolverTests: XCTestCase {
         XCTAssertEqual(request.serveArgs, ["--n-gpu-layers", "9"])
     }
 
+    func testDryRunUsesLayeredEnvironmentAndExplicitConfigDirectory() async throws {
+        let source = try writeSource("""
+        PROVIDER llamacpp
+        MODEL $MODEL_REF
+        PARAM ngl = $NGL
+        PARAM config-dir = $SPINLOOP_CONFIG_DIR
+        ENV NGL=9
+        ENV SPINLOOP_CONFIG_DIR=/env
+        """)
+        let dotEnv = source.deletingLastPathComponent().appendingPathComponent(".env")
+        try Data("MODEL_REF=org/from-dotenv:Q4_0\nNGL=1\nSPINLOOP_CONFIG_DIR=/dotenv\n".utf8).write(to: dotEnv)
+        let executor = RecordingResolverCLIExecutor()
+        let request = try await SpinloopAliasResolver(executor: executor).resolve(
+            alias: Alias(name: "registered", reference: source.path),
+            cli: URL(fileURLWithPath: "/fake/spinloop"),
+            configDirectory: temporaryDirectory.path,
+            environment: ["NGL": "2", "SPINLOOP_CONFIG_DIR": "/process"]
+        )
+
+        XCTAssertEqual(executor.recordedEnvironments.count, 1)
+        let dryRunEnvironment = executor.recordedEnvironments[0]
+        XCTAssertEqual(dryRunEnvironment["MODEL_REF"], "org/from-dotenv:Q4_0")
+        XCTAssertEqual(dryRunEnvironment["NGL"], "9")
+        XCTAssertEqual(dryRunEnvironment["SPINLOOP_CONFIG_DIR"], temporaryDirectory.path)
+        XCTAssertEqual(request.modelId, "org/from-dotenv")
+        XCTAssertEqual(request.quant, "Q4_0")
+        XCTAssertEqual(request.serveArgs, ["--n-gpu-layers", "9", "--config-dir", temporaryDirectory.path])
+    }
+
     func testRunnerSpecificKeysAreNotCanonicalisedAcrossDialects() async throws {
         let cases: [(provider: String, contextSize: Int?, expected: [String])] = [
             ("llamacpp", 4_096, []),
@@ -197,6 +297,26 @@ final class SpinloopAliasResolverTests: XCTestCase {
             XCTAssertEqual(request.contextSize, testCase.contextSize, testCase.provider)
             XCTAssertEqual(request.serveArgs, testCase.expected, testCase.provider)
         }
+    }
+
+    func testVLLMContextUsesMaxModelLenAndFiltersRawPresetValue() async throws {
+        let preset = temporaryDirectory.appendingPathComponent("vllm-context.ini")
+        try Data("[friendly]\nhf = org/model\nmax-model-len = 4096\n".utf8).write(to: preset)
+        let cases: [(context: String, expected: Int)] = [("CONTEXT 32k\n", 32_000), ("", 4_096)]
+        for testCase in cases {
+            let source = try writeSource("PROVIDER vllm\nALIAS friendly\n\(testCase.context)PRESET \(preset.path)\n")
+            let request = try await resolve(source)
+            XCTAssertEqual(request.contextSize, testCase.expected)
+            XCTAssertFalse(request.serveArgs?.contains("--max-model-len") == true)
+            XCTAssertFalse(request.serveArgs?.contains("4096") == true)
+        }
+    }
+
+    func testVLLMDoesNotTreatLlamaCppContextKeyAsContext() async throws {
+        let source = try writeSource("PROVIDER vllm\nMODEL org/model\nPARAM ctx-size = 4096\n")
+        let request = try await resolve(source)
+        XCTAssertNil(request.contextSize)
+        XCTAssertEqual(request.serveArgs, ["--ctx-size", "4096"])
     }
 
     func testRunnerSpecificBooleanRenderingMatchesServeDialects() async throws {

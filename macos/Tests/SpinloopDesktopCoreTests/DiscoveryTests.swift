@@ -80,6 +80,24 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertTrue(result.standardOutput.contains("config=/launchd/config"))
     }
 
+    func testProcessExecutorWithholdsCredentialOutputOnFailure() async throws {
+        let cli = temporaryDirectory.appendingPathComponent("spinloop-credential-failure")
+        let script = "#!/bin/sh\nprintf '%s\\n' '--api-key discovery-secret-placeholder' >&2\nexit 7\n"
+        try Data(script.utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        do {
+            _ = try await ProcessCLIExecutor().execute(
+                executable: cli,
+                arguments: ["serve", "registered", "--dry-run"],
+                environment: ["PATH": "/bin:/usr/bin"]
+            )
+            XCTFail("credential-bearing process failure was reported as success")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("withheld"))
+            XCTAssertFalse(error.localizedDescription.contains("discovery-secret-placeholder"))
+        }
+    }
+
     func testMissingCLHasActionableError() {
         XCTAssertThrowsError(try CLIDiscovery.resolve(explicit: nil, environment: ["PATH": ""], home: "/none")) { error in
             XCTAssertTrue(error.localizedDescription.contains("SPINLOOP_CLI_PATH"))

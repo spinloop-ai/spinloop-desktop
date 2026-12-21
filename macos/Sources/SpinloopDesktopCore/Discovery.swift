@@ -158,6 +158,54 @@ public protocol CLIExecutor: Sendable {
     func execute(executable: URL, arguments: [String], environment: [String: String]) async throws -> CLIResult
 }
 
+/// Formats CLI failures without allowing credential-bearing command output to
+/// reach a UI error or a log. Ordinary diagnostics remain useful; output that
+/// names an engine API key or Hugging Face token is withheld as a whole.
+enum CLIFailureMessage {
+    static func containsCredentialOutput(_ message: String) -> Bool {
+        let lowercase = message.lowercased()
+        return ["--api-key", "--hf-token", "-hft", "--hft"].contains { lowercase.contains($0) }
+    }
+
+    static func forOutput(_ message: String, reason: String) -> String {
+        if containsCredentialOutput(message) {
+            return "\(reason); credential-bearing output was withheld"
+        }
+        return message.isEmpty ? reason : message
+    }
+}
+
+/// A process failure keeps raw output available to the resolver for ordinary
+/// diagnostics, but its public description never exposes secret-only output.
+/// The custom mirror also keeps the output out of reflective error logging.
+final class CLIProcessFailure: Error, LocalizedError, CustomStringConvertible, CustomReflectable, @unchecked Sendable {
+    let reason: String
+    let output: String
+
+    init(reason: String, output: String) {
+        self.reason = reason
+        self.output = output
+    }
+
+    var errorDescription: String? {
+        if CLIFailureMessage.containsCredentialOutput(output) {
+            return "\(reason); credential-bearing output was withheld"
+        }
+        // Raw output is recovered by the resolver only for non-credential
+        // failures. Direct callers get the safe reason, even for secret-only
+        // output that has no recognisable credential flag.
+        return reason
+    }
+
+    var description: String {
+        errorDescription ?? reason
+    }
+
+    var customMirror: Mirror {
+        Mirror(self, children: ["reason": reason], displayStyle: .class)
+    }
+}
+
 private final class CLIOutputBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var value = Data()
@@ -238,7 +286,7 @@ public struct ProcessCLIExecutor: CLIExecutor {
         guard result.status == 0, process.terminationReason == .exit else {
             let message = result.standardError.isEmpty ? result.standardOutput : result.standardError
             let reason = process.terminationReason == .exit ? "exit status \(result.status)" : "termination reason \(process.terminationReason.rawValue)"
-            throw DiscoveryError.cliFailed(message.isEmpty ? reason : message)
+            throw CLIProcessFailure(reason: reason, output: message)
         }
         return result
     }

@@ -44,3 +44,10 @@
 - [x] 8.2 Resolve absolute preset paths absolutely and relative paths beside the Spinloop; add absolute and relative preset tests.
 - [x] 8.3 Match Spinloop environment precedence (process environment over `.env`, with Spinloop `ENV` last) and test model, quant, context, and serve-argument changes.
 - [x] 8.4 Use runner-specific canonical and boolean dialect behaviour; verify llama.cpp, vLLM, and MTPLX rendering for true and false values.
+
+## 9. Second alias-resolution review fixes
+
+- [x] 9.1 Reject `hf-token` and `hft` for every supported runner without sending a request or exposing the value; cover vLLM and MTPLX as well as llama.cpp.
+- [x] 9.2 Sanitise production `ProcessCLIExecutor` failures and resolver-thrown failures so credential-bearing stdout/stderr cannot reach UI errors or logs; test the real throwing process path.
+- [x] 9.3 Load the source and layered environment before dry-run validation, using the same snapshot for derivation and keeping the explicit `SPINLOOP_CONFIG_DIR` consistent; test `.env`-only values and config-directory expansion.
+- [x] 9.4 Use vLLM `max-model-len` for context fallback and filter raw computed context/parallelism flags; test explicit and preset context precedence without duplicate flags.

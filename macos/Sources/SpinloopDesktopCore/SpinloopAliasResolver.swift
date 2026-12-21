@@ -31,84 +31,153 @@ public struct SpinloopAliasResolver: AliasResolving {
         configDirectory: String,
         environment: [String: String]
     ) async throws -> StartRequest {
-        var cliEnvironment = environment
-        cliEnvironment["SPINLOOP_CONFIG_DIR"] = configDirectory
+        // Load the source and construct the complete environment before CLI
+        // validation. The dry run and deploy derivation must see the same
+        // process, .env, ENV, and explicit config-directory values.
+        let initial: AliasResolutionContext
+        do {
+            initial = try await loadContext(alias: alias, configDirectory: configDirectory, environment: environment)
+        } catch {
+            throw DiscoveryError.aliasResolutionFailed(error.localizedDescription)
+        }
 
-        // Besides validating the alias and its Spinloop/preset, this keeps all
-        // CLI/process failures visible instead of launching a second foreground
-        // process whose stderr and exit status would be lost.
-        let result = try await executor.execute(
-            executable: cli,
-            arguments: ["serve", alias.name, "--dry-run"],
-            environment: cliEnvironment
-        )
+        let result: CLIResult
+        do {
+            result = try await executor.execute(
+                executable: cli,
+                arguments: ["serve", alias.name, "--dry-run"],
+                environment: initial.variables
+            )
+        } catch {
+            // Production executors sanitise recognisable credential output.
+            // The preloaded context also covers secrets printed without a flag,
+            // and presets whose contents have not been loaded yet.
+            if let failure = error as? CLIProcessFailure {
+                if initial.mayContainCredentials || CLIFailureMessage.containsCredentialOutput(failure.output) {
+                    throw DiscoveryError.cliFailed("CLI dry run failed; credential-bearing output was withheld")
+                }
+                throw DiscoveryError.cliFailed(failure.output.isEmpty ? failure.reason : failure.output)
+            }
+            if initial.mayContainCredentials || CLIFailureMessage.containsCredentialOutput(error.localizedDescription) {
+                throw DiscoveryError.cliFailed("CLI dry run failed; credential-bearing output was withheld")
+            }
+            throw error
+        }
         guard result.status == 0 else {
             let message = result.standardError.isEmpty ? result.standardOutput : result.standardError
-            if ["--api-key", "--hf-token", "-hft"].contains(where: { message.contains($0) }) {
-                throw DiscoveryError.cliFailed("CLI dry run failed (exit status \(result.status)); credential-bearing output was withheld")
+            if initial.mayContainCredentials {
+                throw DiscoveryError.cliFailed("exit status \(result.status); credential-bearing output was withheld")
             }
-            throw DiscoveryError.cliFailed(message.isEmpty ? "exit status \(result.status)" : message)
+            throw DiscoveryError.cliFailed(CLIFailureMessage.forOutput(message, reason: "exit status \(result.status)"))
         }
 
         do {
-            // Re-read the machine-local registry after the CLI validation so a
-            // stale menu snapshot cannot start a different Spinloop target.
+            // Re-read the registration after CLI validation so a stale menu
+            // snapshot cannot switch targets. Derive from the same source and
+            // environment snapshot that the dry run just validated.
             let registered = try AliasStore.load(directory: configDirectory)
                 .first { $0.name == alias.name }
-            guard let registered else {
-                throw ResolutionFailure.invalid("alias \"\(alias.name)\" is not registered")
+            guard let registered, registered.reference == initial.reference else {
+                throw ResolutionFailure.invalid("alias \"\(alias.name)\" changed during CLI validation; retry the start")
             }
-            let source = try await SourceLoader(session: session).loadAlias(
-                reference: registered.reference,
-                configDirectory: configDirectory
-            )
-            var selection = try SpinloopSelection.parse(source.text)
-            var variables = environment
-            if source.location.isFileURL {
-                let dotEnv = source.location.deletingLastPathComponent().appendingPathComponent(".env")
-                if FileManager.default.fileExists(atPath: dotEnv.path) {
-                    let contents = try String(contentsOf: dotEnv, encoding: .utf8)
-                    var dotEnvValues: [String: String] = [:]
-                    for line in contents.split(separator: "\n", omittingEmptySubsequences: false) {
-                        let text = line.trimmingCharacters(in: .whitespaces)
-                        guard !text.isEmpty, !text.hasPrefix("#") else { continue }
-                        let entry = text.hasPrefix("export ") ? String(text.dropFirst(7)) : text
-                        guard let separator = entry.firstIndex(of: "=") else { continue }
-                        let key = String(entry[..<separator]).trimmingCharacters(in: .whitespaces)
-                        var value = String(entry[entry.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
-                        value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                        guard !key.isEmpty, !value.isEmpty else { continue }
-                        // Parse the whole file first so the last repeated key
-                        // wins, just as Spinloop's ParseEnvFile does.
-                        dotEnvValues[key] = value
-                    }
-                    // .env fills gaps only. A non-empty process environment
-                    // value wins; Spinloop ENV instructions are applied below
-                    // and override both sources.
-                    for (key, value) in dotEnvValues where variables[key] == nil || variables[key] == "" {
-                        variables[key] = value
-                    }
-                }
-            }
-            for item in selection.environment {
-                variables[item.key] = try EnvironmentReferences.expand(item.value, variables: variables)
-            }
-            try selection.expandReferences(using: variables)
+            var selection = initial.selection
+            try selection.expandReferences(using: initial.variables)
             return try await DeployConfigDerivation(
                 selection: selection,
-                source: source,
-                variables: variables,
+                source: initial.source,
+                variables: initial.variables,
                 session: session
             ).makeRequest()
         } catch {
             throw DiscoveryError.aliasResolutionFailed(error.localizedDescription)
         }
     }
+
+    private func loadContext(
+        alias: Alias,
+        configDirectory: String,
+        environment: [String: String]
+    ) async throws -> AliasResolutionContext {
+        let registered = try AliasStore.load(directory: configDirectory)
+            .first { $0.name == alias.name }
+        guard let registered else {
+            throw ResolutionFailure.invalid("alias \"\(alias.name)\" is not registered")
+        }
+        let source = try await SourceLoader(session: session).loadAlias(
+            reference: registered.reference,
+            configDirectory: configDirectory
+        )
+        let selection = try SpinloopSelection.parse(source.text)
+        let credentialParameters: Set<String> = ["api-key", "api-key-file", "hf-token", "hft"]
+        let sourceMayContainCredentials = !selection.preset.isEmpty || selection.parameters.contains {
+            credentialParameters.contains($0.key.trimmingCharacters(in: .whitespaces).lowercased())
+        }
+        var variables = environment
+        // The explicit app/launchd directory is a machine-local override. Use
+        // it for both alias lookup and $SPINLOOP_CONFIG_DIR expansion.
+        variables["SPINLOOP_CONFIG_DIR"] = configDirectory
+        if source.location.isFileURL {
+            let dotEnv = source.location.deletingLastPathComponent().appendingPathComponent(".env")
+            if FileManager.default.fileExists(atPath: dotEnv.path) {
+                let contents = try String(contentsOf: dotEnv, encoding: .utf8)
+                var dotEnvValues: [String: String] = [:]
+                for line in contents.split(separator: "\n", omittingEmptySubsequences: false) {
+                    let text = line.trimmingCharacters(in: .whitespaces)
+                    guard !text.isEmpty, !text.hasPrefix("#") else { continue }
+                    let entry = text.hasPrefix("export ") ? String(text.dropFirst(7)) : text
+                    guard let separator = entry.firstIndex(of: "=") else { continue }
+                    let key = String(entry[..<separator]).trimmingCharacters(in: .whitespaces)
+                    var value = String(entry[entry.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
+                    value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                    guard !key.isEmpty, !value.isEmpty else { continue }
+                    // Parse the whole file first so the last repeated key wins,
+                    // just as Spinloop's ParseEnvFile does.
+                    dotEnvValues[key] = value
+                }
+                // .env fills gaps only. A non-empty process environment value
+                // wins; Spinloop ENV instructions are applied below and override
+                // both sources.
+                for (key, value) in dotEnvValues where variables[key] == nil || variables[key] == "" {
+                    variables[key] = value
+                }
+            }
+        }
+        for item in selection.environment {
+            // Keep the explicit directory authoritative even when an ENV line
+            // mentions or attempts to replace SPINLOOP_CONFIG_DIR.
+            variables["SPINLOOP_CONFIG_DIR"] = configDirectory
+            variables[item.key] = try EnvironmentReferences.expand(item.value, variables: variables)
+        }
+        variables["SPINLOOP_CONFIG_DIR"] = configDirectory
+        let environmentMayContainCredentials = variables.contains { entry in
+            guard !entry.value.isEmpty else { return false }
+            let name = entry.key.uppercased()
+            return ["TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "API_KEY", "HFT"].contains {
+                name.contains($0)
+            }
+        }
+        let mayContainCredentials = sourceMayContainCredentials || environmentMayContainCredentials
+        return AliasResolutionContext(
+            reference: registered.reference,
+            source: source,
+            selection: selection,
+            variables: variables,
+            mayContainCredentials: mayContainCredentials
+        )
+    }
 }
 
 private struct ResolvedSource {
     let text: String
     let location: URL
+}
+
+private struct AliasResolutionContext {
+    let reference: String
+    let source: ResolvedSource
+    var selection: SpinloopSelection
+    let variables: [String: String]
+    let mayContainCredentials: Bool
 }
 
 private struct SourceLoader {
@@ -462,7 +531,12 @@ private struct DeployConfigDerivation {
 
         var context = selection.context
         if context.isEmpty {
-            let key = runner == "mtplx" ? "context-window" : "ctx-size"
+            let key: String
+            switch runner {
+            case "llamacpp": key = "ctx-size"
+            case "vllm": key = "max-model-len"
+            default: key = "context-window"
+            }
             context = presetValue(key, layers: [global, section, parameters], runner: runner)
         }
         let contextSize = try context.isEmpty ? nil : Self.parseContext(context)
@@ -556,11 +630,21 @@ private struct DeployConfigDerivation {
         // vLLM takes its model positionally, but its deployment preset still
         // uses `hf` as the model key. Do not also pass that key as a raw flag.
         if runner == "vllm" && name == "hf" { return true }
-        let owned: Set<String> = [
-            "model", "model-url", "hf-repo", "hf-file",
-            "ctx-size", "alias", "metrics", "model-id", "context-window", "max-active-requests",
-            "parallel", "max-num-seqs", "max-concurrent-requests"
+        var owned: Set<String> = [
+            "model", "model-url", "hf-repo", "hf-file", "alias", "metrics", "model-id",
+            "max-concurrent-requests"
         ]
+        // Context and parallelism are computed by the daemon in each runner's
+        // own vocabulary. Do not drop another runner's raw key, and do not leave
+        // a raw computed flag alongside the deploy config's value.
+        switch runner {
+        case "llamacpp":
+            owned.formUnion(["ctx-size", "parallel"])
+        case "vllm":
+            owned.formUnion(["max-model-len", "max-num-seqs"])
+        default:
+            owned.formUnion(["context-window", "max-active-requests"])
+        }
         return owned.contains(name)
     }
 
@@ -579,8 +663,11 @@ private struct DeployConfigDerivation {
             let name = canonical(parameter.key, runner: runner)
             let value = parameter.value.trimmingCharacters(in: .whitespaces)
             switch name {
-            case "hf-token":
-                throw ResolutionFailure.invalid("hf-token is a credential and cannot be represented safely in a daemon start request; remove it or use the daemon's supported credential mechanism")
+            case "hf-token", "hft":
+                // hft is llama.cpp's short alias, but a dialect without that
+                // alias must not turn the same spelling into --hft <secret>.
+                // Reject both spellings for every supported runner.
+                throw ResolutionFailure.invalid("hf-token/hft is a credential and cannot be represented safely for runner \(runner); remove it or use the daemon's supported credential mechanism")
             case "api-key":
                 guard !value.isEmpty else {
                     throw ResolutionFailure.invalid("api-key has no value; provide a key through the daemon's supported credential mechanism")

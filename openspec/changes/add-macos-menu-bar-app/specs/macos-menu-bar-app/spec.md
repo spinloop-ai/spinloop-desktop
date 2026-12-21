@@ -110,11 +110,15 @@ The application SHALL preserve supported credential semantics without silently d
 - **THEN** the start request carries that value in `engineApiKey` and does not duplicate it in `serveArgs`
 
 #### Scenario: Hugging Face token
-- **WHEN** an alias configuration contains `hf-token` or its supported short alias
-- **THEN** resolution fails closed, no start request is sent, and the error does not contain the token
+- **WHEN** an alias configuration for any supported runner contains `hf-token` or `hft`
+- **THEN** resolution fails closed, no start request is sent, and neither `serveArgs` nor the error contains the token
+
+#### Scenario: Thrown CLI failure
+- **WHEN** the production CLI exits nonzero after writing credential-bearing stdout or stderr
+- **THEN** the UI error does not contain the credential and no start request is sent
 
 ### Requirement: Alias source fidelity
-The application SHALL resolve preset paths and environment layers like Spinloop and render flags using each runner's own dialect.
+The application SHALL resolve preset paths and environment layers like Spinloop and render flags using each runner's own dialect. The dry run and deploy derivation SHALL use the same source and environment snapshot.
 
 #### Scenario: Absolute and relative presets
 - **WHEN** a Spinloop names an absolute preset or a relative preset
@@ -122,11 +126,17 @@ The application SHALL resolve preset paths and environment layers like Spinloop 
 
 #### Scenario: Environment precedence
 - **WHEN** process environment, `.env`, and Spinloop `ENV` values differ
-- **THEN** process values win over `.env`, `.env` fills gaps, and Spinloop `ENV` overrides both
+- **THEN** process values win over `.env`, `.env` fills gaps, Spinloop `ENV` overrides both, and the dry run receives those same values
+- **AND** the explicit app configuration directory remains authoritative for `SPINLOOP_CONFIG_DIR` in both paths
 
 #### Scenario: Runner boolean values
 - **WHEN** vLLM or MTPLX configuration contains a value such as `verbose=false`
 - **THEN** the flag and value are rendered using that runner's dialect rather than llama.cpp's bare-boolean rules
+
+#### Scenario: vLLM context reconciliation
+- **WHEN** vLLM has `CONTEXT 32k` and its preset contains `max-model-len = 4096`
+- **THEN** the request has `contextSize` 32000 and no raw `max-model-len` in `serveArgs`
+- **AND** without an explicit `CONTEXT`, the preset's `max-model-len` supplies `contextSize` instead of llama.cpp's `ctx-size`
 
 ### Requirement: Safe engine stopping
 The application SHALL never stop all engines by default and SHALL require a non-empty `instanceId` or an explicit user-confirmed `all:true` request for a stop operation.
