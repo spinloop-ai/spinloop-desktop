@@ -39,12 +39,16 @@ The app SHALL decode only the daemon's allow-listed alias metadata and start fie
 - **WHEN** the daemon returns a non-2xx response whose body contains a credential
 - **THEN** the app shows only a sanitised HTTP status error and never includes the body or credential in the menu error
 
-### Requirement: Remote alias access is preflighted
-The app SHALL require HTTPS for a non-loopback daemon alias endpoint and SHALL permit plain HTTP only for a loopback endpoint; it SHALL perform this check before any network request and SHALL require daemon authentication when the daemon demands it.
+### Requirement: Every daemon operation is preflighted
+The shared app client SHALL require HTTPS for every non-loopback daemon endpoint and SHALL permit plain HTTP only for a loopback endpoint. It SHALL perform this check before token resolution or network I/O for alias metadata/start, explicit start, instance list/status/metrics, and stop operations. It SHALL refuse redirect following so credentials or request bodies cannot be forwarded to an unchecked destination, and SHALL require daemon authentication when the daemon demands it.
 
-#### Scenario: Remote plain HTTP is refused
+#### Scenario: Remote plain HTTP is refused for every operation
 - **WHEN** the configured daemon URL is non-loopback plain HTTP
-- **THEN** the app rejects the alias operation before invoking its transport and does not send a bearer token
+- **THEN** the app rejects every daemon operation before token resolution or transport and does not send a bearer token
+
+#### Scenario: A redirect is not followed
+- **WHEN** an allowed daemon endpoint returns a redirect
+- **THEN** the app surfaces a sanitised error without following the redirect or forwarding credentials
 
 #### Scenario: Remote HTTPS is used
 - **WHEN** the configured daemon URL is non-loopback HTTPS and the caller supplies the daemon token through the token provider

@@ -38,7 +38,7 @@ The production daemon client uses the existing injected token-provider seam, wit
 
 ### Transport preflight and error boundary
 
-Before constructing an alias request, the client rejects credential-bearing daemon URLs and non-loopback plain HTTP. Loopback HTTP is allowed for local development and the default daemon. All alias responses use the same sanitised error boundary as the existing client: non-2xx bodies and transport/decoder diagnostics are withheld, while the HTTP status remains available for actionable UI text. The vendored OpenAPI snapshot and parsed contract tests are updated with the alias routes and allow-listed schemas.
+Before any daemon operation, the shared client rejects credential-bearing daemon URLs and non-loopback plain HTTP before token resolution or transport. Loopback HTTP is allowed for local development and the default daemon. Redirect following is disabled: a redirect response is surfaced as a sanitised non-2xx error rather than forwarding credentials or a start body to an unchecked destination. All daemon responses use the same sanitised error boundary: non-2xx bodies and transport/decoder diagnostics are withheld, while the HTTP status remains available for actionable UI text. The vendored OpenAPI snapshot and parsed contract tests are updated with the alias routes and allow-listed schemas.
 
 ## Risks / Trade-offs
 
