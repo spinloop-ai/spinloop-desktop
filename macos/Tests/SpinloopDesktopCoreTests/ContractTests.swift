@@ -1,9 +1,10 @@
 import Foundation
-import XCTest
+import Testing
 import Yams
 @testable import SpinloopDesktopCore
 
-final class ContractTests: XCTestCase {
+@Suite
+struct ContractTests {
     private var contractURL: URL {
         // Keep this relative to the test source, not the process working
         // directory or a sibling checkout of the daemon repository.
@@ -96,6 +97,8 @@ final class ContractTests: XCTestCase {
         }
 
         let routes = [
+            ("/v1/aliases/{alias}", "get", "#/components/schemas/AliasMetadataResponse"),
+            ("/v1/aliases/{alias}/start", "post", "#/components/schemas/AliasStartResponse"),
             ("/v1/engines", "get", "#/components/schemas/EngineListResponse"),
             ("/v1/engines/{instanceId}", "get", "#/components/schemas/StatusResponse"),
             ("/v1/engines/{instanceId}/metrics", "get", "#/components/schemas/Stats"),
@@ -121,6 +124,91 @@ final class ContractTests: XCTestCase {
         let stopRequestSchema = try requestSchema(stop, route: "POST /v1/stop")
         try require(startRequestSchema == "#/components/schemas/StartRequest", "POST /v1/start has the wrong request schema")
         try require(stopRequestSchema == "#/components/schemas/StopRequest", "POST /v1/stop has the wrong request schema")
+
+        guard let aliasPath = dictionary(paths["/v1/aliases/{alias}"]),
+              let metadataOperation = dictionary(aliasPath["get"]),
+              let aliasStartPath = dictionary(paths["/v1/aliases/{alias}/start"]),
+              let aliasStartOperation = dictionary(aliasStartPath["post"]) else {
+            throw Drift(message: "alias metadata/start operations are missing")
+        }
+        for (operation, route) in [
+            (metadataOperation, "GET /v1/aliases/{alias}"),
+            (aliasStartOperation, "POST /v1/aliases/{alias}/start")
+        ] {
+            guard let security = array(operation["security"]),
+                  let requirement = security.first.flatMap({ dictionary($0) }),
+                  requirement["bearerAuth"] != nil else {
+                throw Drift(message: "\(route) must require bearer authentication")
+            }
+            let description = (operation["description"] as? String ?? "")
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+            try require(
+                description.contains("HTTPS") && description.contains("TLS") && description.contains("bearer authentication"),
+                "\(route) must document HTTPS, bearer authentication, and TLS termination"
+            )
+            guard let parameters = array(operation["parameters"]),
+                  let parameter = parameters.compactMap({ dictionary($0) }).first(where: { $0["name"] as? String == "alias" }),
+                  parameter["in"] as? String == "path",
+                  parameter["required"] as? Bool == true,
+                  let parameterSchema = dictionary(parameter["schema"]),
+                  parameterSchema["type"] as? String == "string",
+                  parameterSchema["minLength"] as? Int == 1 else {
+                throw Drift(message: "\(route) must require a non-empty alias path parameter")
+            }
+        }
+
+        guard let aliasBody = dictionary(aliasStartOperation["requestBody"]),
+              aliasBody["required"] as? Bool == false,
+              let aliasContent = dictionary(aliasBody["content"]),
+              let aliasJSON = dictionary(aliasContent["application/json"]),
+              let emptyObject = dictionary(aliasJSON["schema"]),
+              emptyObject["type"] as? String == "object",
+              emptyObject["additionalProperties"] as? Bool == false,
+              emptyObject["maxProperties"] as? Int == 0,
+              dictionary(emptyObject["properties"]) == nil || dictionary(emptyObject["properties"])?.isEmpty == true else {
+            throw Drift(message: "POST /v1/aliases/{alias}/start must accept only an optional empty JSON object")
+        }
+        let info = dictionary(root["info"])
+        let infoDescription = (info?["description"] as? String ?? "")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        try require(
+            infoDescription.contains("Remote access requires HTTPS and bearer authentication") && infoDescription.contains("TLS must be terminated"),
+            "the contract must document remote HTTPS, bearer authentication, and TLS termination"
+        )
+
+        guard let metadataSchema = dictionary(schemas["AliasMetadataResponse"]),
+              metadataSchema["additionalProperties"] as? Bool == false else {
+            throw Drift(message: "AliasMetadataResponse must be a closed allow-listed object")
+        }
+        let aliasMetadata = try flattenedProperties("AliasMetadataResponse", schemas: schemas)
+        let expectedMetadataFields: Set<String> = ["alias", "sourceKind", "provider", "model", "servedName", "contextSize"]
+        try require(Set(aliasMetadata.keys) == expectedMetadataFields, "AliasMetadataResponse has the wrong allow-listed fields")
+        let metadataRequired = try requiredFields("AliasMetadataResponse", schemas: schemas)
+        try require(metadataRequired == ["alias", "sourceKind", "provider", "model"], "AliasMetadataResponse has the wrong required fields")
+        for (field, type) in [
+            ("alias", "string"), ("sourceKind", "string"), ("provider", "string"),
+            ("model", "string"), ("servedName", "string"), ("contextSize", "integer")
+        ] {
+            try require(dictionary(aliasMetadata[field])?["type"] as? String == type, "AliasMetadataResponse.\(field) must be \(type)")
+        }
+
+        guard let startSchema = dictionary(schemas["AliasStartResponse"]),
+              startSchema["additionalProperties"] as? Bool == false else {
+            throw Drift(message: "AliasStartResponse must be a closed allow-listed object")
+        }
+        let aliasStartResponse = try flattenedProperties("AliasStartResponse", schemas: schemas)
+        let expectedStartFields: Set<String> = ["instanceId", "state", "runner", "model", "servedName", "contextSize"]
+        try require(Set(aliasStartResponse.keys) == expectedStartFields, "AliasStartResponse has the wrong allow-listed fields")
+        let startRequired = try requiredFields("AliasStartResponse", schemas: schemas)
+        try require(startRequired == ["instanceId", "state"], "AliasStartResponse must require instanceId and state")
+        for (field, type) in [
+            ("instanceId", "string"), ("state", "string"), ("runner", "string"),
+            ("model", "string"), ("servedName", "string"), ("contextSize", "integer")
+        ] {
+            try require(dictionary(aliasStartResponse[field])?["type"] as? String == type, "AliasStartResponse.\(field) must be \(type)")
+        }
 
         let list = try flattenedProperties("EngineListResponse", schemas: schemas)
         try require(list["instances"] != nil, "EngineListResponse is missing instances")
@@ -153,25 +241,71 @@ final class ContractTests: XCTestCase {
         try require(stopResponse["all"] != nil && stopResponse["instances"] != nil, "StopResponse must define all and instances")
     }
 
-    func testVendoredContractDefinesEveryRouteAndSchemaUsedByClient() throws {
+    @Test func testVendoredContractDefinesEveryRouteAndSchemaUsedByClient() throws {
         let contract = try String(contentsOf: contractURL, encoding: .utf8)
-        XCTAssertNoThrow(try validateContract(contract))
+        #expect(throws: Never.self, performing: { try validateContract(contract) })
     }
 
-    func testContractDriftFixtureIsDetected() throws {
+    @Test func testContractDriftFixtureIsDetected() throws {
         let contract = try String(contentsOf: contractURL, encoding: .utf8)
         let routeDrift = contract.replacingOccurrences(of: "/v1/engines/{instanceId}/metrics:", with: "/v1/old-metrics:")
-        XCTAssertThrowsError(try validateContract(routeDrift)) { error in
-            XCTAssertTrue(String(describing: error).contains("GET /v1/engines/{instanceId}/metrics"))
-        }
+        let routeError = #expect(throws: Drift.self, performing: { try validateContract(routeDrift) })
+        #expect(routeError?.description.contains("GET /v1/engines/{instanceId}/metrics") == true)
 
         let schemaDrift = contract.replacingOccurrences(
             of: "        instanceId:\n          type: string\n          description: The daemon engine instance ID, distinct from any EC2 instance ID.",
             with: "        instanceID:\n          type: string\n          description: The daemon engine instance ID, distinct from any EC2 instance ID."
         )
-        XCTAssertNotEqual(schemaDrift, contract, "the schema drift fixture must change the contract")
-        XCTAssertThrowsError(try validateContract(schemaDrift)) { error in
-            XCTAssertTrue(String(describing: error).contains("StatusResponse is missing instanceId") || String(describing: error).contains("Stats is missing instanceId"))
+        #expect(schemaDrift != contract, "the schema drift fixture must change the contract")
+        let schemaError = #expect(throws: Drift.self, performing: { try validateContract(schemaDrift) })
+        #expect(
+            schemaError?.description.contains("StatusResponse is missing instanceId") == true
+                || schemaError?.description.contains("Stats is missing instanceId") == true
+        )
+    }
+
+    @Test func testAliasContractDriftFixturesAreDetected() throws {
+        let contract = try String(contentsOf: contractURL, encoding: .utf8)
+        let fixtures = [
+            (
+                "missing alias route",
+                "/v1/aliases/{alias}:",
+                "/v1/retired-alias:",
+                "missing GET /v1/aliases/{alias}"
+            ),
+            (
+                "wrong alias response schema",
+                "$ref: \"#/components/schemas/AliasMetadataResponse\"",
+                "$ref: \"#/components/schemas/StatusResponse\"",
+                "GET /v1/aliases/{alias} uses #/components/schemas/StatusResponse"
+            ),
+            (
+                "non-empty alias start request",
+                "maxProperties: 0",
+                "maxProperties: 1",
+                "POST /v1/aliases/{alias}/start must accept only an optional empty JSON object"
+            ),
+            (
+                "wrong alias metadata fields",
+                "        sourceKind:\n          type: string\n          enum: [local, remote]",
+                "        sourceType:\n          type: string\n          enum: [local, remote]",
+                "AliasMetadataResponse has the wrong allow-listed fields"
+            ),
+            (
+                "missing alias start identity requirement",
+                "required: [instanceId, state]",
+                "required: [state]",
+                "AliasStartResponse must require instanceId and state"
+            )
+        ]
+        for (name, original, replacement, expectedError) in fixtures {
+            let drift = contract.replacingOccurrences(of: original, with: replacement)
+            #expect(drift != contract, "\(name) fixture must change the contract")
+            let error = #expect(throws: Drift.self, "\(name)", performing: { try validateContract(drift) })
+            #expect(
+                error?.description.contains(expectedError) == true,
+                "\(name): expected error containing \(expectedError), got \(error?.description ?? "no error")"
+            )
         }
     }
 }

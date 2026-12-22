@@ -95,6 +95,62 @@ public struct EngineListResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// The non-secret, allow-listed metadata returned for a daemon-local alias.
+/// Source references, raw configuration, environment values, serve arguments,
+/// and credentials are deliberately not represented here.
+public struct AliasMetadataResponse: Codable, Equatable, Sendable {
+    public var alias: String
+    public var sourceKind: String
+    public var provider: String
+    public var model: String
+    public var servedName: String?
+    public var contextSize: Int?
+
+    public init(
+        alias: String,
+        sourceKind: String,
+        provider: String,
+        model: String,
+        servedName: String? = nil,
+        contextSize: Int? = nil
+    ) {
+        self.alias = alias
+        self.sourceKind = sourceKind
+        self.provider = provider
+        self.model = model
+        self.servedName = servedName
+        self.contextSize = contextSize
+    }
+}
+
+/// The allow-listed initial status returned by an alias-derived start. This is
+/// intentionally separate from EngineInstance: the latter can decode additional
+/// status fields that the alias API does not expose.
+public struct AliasStartResponse: Codable, Equatable, Sendable {
+    public var instanceId: String?
+    public var state: EngineState
+    public var runner: String?
+    public var model: String?
+    public var servedName: String?
+    public var contextSize: Int?
+
+    public init(
+        instanceId: String?,
+        state: EngineState,
+        runner: String? = nil,
+        model: String? = nil,
+        servedName: String? = nil,
+        contextSize: Int? = nil
+    ) {
+        self.instanceId = instanceId
+        self.state = state
+        self.runner = runner
+        self.model = model
+        self.servedName = servedName
+        self.contextSize = contextSize
+    }
+}
+
 public struct TokenStats: Codable, Equatable, Sendable {
     public var running: Int?
     public var counter: Int?

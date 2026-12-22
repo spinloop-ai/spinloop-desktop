@@ -1,9 +1,11 @@
 import AppKit
 import Foundation
-import XCTest
+import Testing
 @testable import SpinloopDesktopApp
 
-final class AppBundleTests: XCTestCase {
+@Suite(.serialized)
+@MainActor
+struct AppBundleTests {
     private var resourcesURL: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -12,60 +14,55 @@ final class AppBundleTests: XCTestCase {
             .appendingPathComponent("Sources/SpinloopDesktopApp/Resources")
     }
 
-    func testInfoPlistIsMenuBarOnly() throws {
+    @Test func testInfoPlistIsMenuBarOnly() throws {
         let url = resourcesURL.appendingPathComponent("Info.plist")
         let data = try Data(contentsOf: url)
-        let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as! [String: Any]
-        XCTAssertEqual(plist["LSUIElement"] as? Bool, true)
-        XCTAssertEqual(plist["CFBundlePackageType"] as? String, "APPL")
+        let propertyList = try PropertyListSerialization.propertyList(from: data, format: nil)
+        let plist = try #require(propertyList as? [String: Any])
+        #expect(plist["LSUIElement"] as? Bool == true)
+        #expect(plist["CFBundlePackageType"] as? String == "APPL")
     }
 
-    func testIconIsTemplateAccessibleAndSized() {
+    @Test func testIconIsTemplateAccessibleAndSized() {
         let image = SpinloopIcon.makeImage()
-        XCTAssertTrue(image.isTemplate)
-        XCTAssertEqual(image.accessibilityDescription, "Spinloop")
-        XCTAssertEqual(image.accessibilityDescription, SpinloopIcon.accessibilityName)
-        XCTAssertEqual(image.size.width, 22)
-        XCTAssertEqual(image.size.height, 22)
-        XCTAssertFalse(image.representations.isEmpty)
+        #expect(image.isTemplate)
+        #expect(image.accessibilityDescription == "Spinloop")
+        #expect(image.accessibilityDescription == SpinloopIcon.accessibilityName)
+        #expect(image.size.width == 22)
+        #expect(image.size.height == 22)
+        #expect(!image.representations.isEmpty)
     }
 
-    func testMenuBarImageHasCrossOpeningAndFourOrbits() {
+    @Test func testMenuBarImageHasCrossOpeningAndFourOrbits() {
         let image = SpinloopIcon.makeImage()
         assertIconGeometry(render(image), side: 88)
     }
 
-    func testIconRendersInLightAndDarkAppearances() {
+    @Test func testIconRendersInLightAndDarkAppearances() {
         let previous = NSAppearance.current
         defer { NSAppearance.current = previous }
         for name in [NSAppearance.Name.aqua, .darkAqua] {
             NSAppearance.current = NSAppearance(named: name)!
             let image = SpinloopIcon.makeImage()
-            XCTAssertTrue(image.isTemplate)
+            #expect(image.isTemplate)
             assertIconGeometry(render(image), side: 88)
         }
     }
 
-    func testBundledSVGAndICNSHaveTheSameGeometry() throws {
+    @Test func testBundledSVGAndICNSHaveTheSameGeometry() throws {
         let svgURL = resourcesURL.appendingPathComponent("SpinloopIcon.svg")
-        guard let svgImage = NSImage(contentsOf: svgURL) else {
-            XCTFail("Could not load SpinloopIcon.svg")
-            return
-        }
+        let svgImage = try #require(NSImage(contentsOf: svgURL), "Could not load SpinloopIcon.svg")
         assertIconGeometry(render(svgImage), side: 88)
 
         let svg = try String(contentsOf: svgURL, encoding: .utf8)
-        XCTAssertTrue(svg.contains("id=\"central-opening\""))
-        XCTAssertTrue(svg.contains("rx=\"69.818\""))
+        #expect(svg.contains("id=\"central-opening\""))
+        #expect(svg.contains("rx=\"69.818\""))
         for identifier in ["orbit-top", "orbit-right", "orbit-bottom", "orbit-left"] {
-            XCTAssertTrue(svg.contains("id=\"\(identifier)\""), "Missing \(identifier)")
+            #expect(svg.contains("id=\"\(identifier)\""), "Missing \(identifier)")
         }
 
         let icnsURL = resourcesURL.appendingPathComponent("SpinloopIcon.icns")
-        guard let icnsImage = NSImage(contentsOf: icnsURL) else {
-            XCTFail("Could not load SpinloopIcon.icns")
-            return
-        }
+        let icnsImage = try #require(NSImage(contentsOf: icnsURL), "Could not load SpinloopIcon.icns")
         assertIconGeometry(render(icnsImage), side: 88)
     }
 
@@ -100,7 +97,7 @@ final class AppBundleTests: XCTestCase {
             NSPoint(x: 21.5, y: 21.5)
         ]
         for point in transparentPoints {
-            XCTAssertTrue(alpha(at: point, in: rep, side: side) < 8, "Expected transparency at \(point)")
+            #expect(alpha(at: point, in: rep, side: side) < 8, "Expected transparency at \(point)")
         }
 
         let opaquePoints = [
@@ -114,7 +111,7 @@ final class AppBundleTests: XCTestCase {
             NSPoint(x: 8.25, y: 13.75), NSPoint(x: 13.75, y: 8.25)
         ]
         for point in opaquePoints {
-            XCTAssertTrue(alpha(at: point, in: rep, side: side) > 100, "Expected an arm or orbit at \(point)")
+            #expect(alpha(at: point, in: rep, side: side) > 100, "Expected an arm or orbit at \(point)")
         }
     }
 

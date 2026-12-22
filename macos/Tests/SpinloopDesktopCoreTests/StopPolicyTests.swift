@@ -1,25 +1,26 @@
 import Foundation
-import XCTest
+import Testing
 @testable import SpinloopDesktopCore
 
-final class StopPolicyTests: XCTestCase {
-    func testMissingBlankAndAmbiguousTargetsAreRejected() throws {
-        XCTAssertThrowsError(try StopPolicy.request()) { XCTAssertEqual($0 as? StopPolicyError, .missingTarget) }
-        XCTAssertThrowsError(try StopPolicy.request(instanceId: "  \t")) { XCTAssertEqual($0 as? StopPolicyError, .blankInstanceID) }
-        XCTAssertThrowsError(try StopPolicy.request(instanceId: "one", all: true, confirmed: true)) { XCTAssertEqual($0 as? StopPolicyError, .ambiguousTarget) }
+@Suite
+struct StopPolicyTests {
+    @Test func testMissingBlankAndAmbiguousTargetsAreRejected() throws {
+        #expect(throws: StopPolicyError.missingTarget, performing: { try StopPolicy.request() })
+        #expect(throws: StopPolicyError.blankInstanceID, performing: { try StopPolicy.request(instanceId: "  \t") })
+        #expect(throws: StopPolicyError.ambiguousTarget, performing: { try StopPolicy.request(instanceId: "one", all: true, confirmed: true) })
     }
 
-    func testStopAllRequiresConfirmationAndEncodesOnlyAllTrue() throws {
-        XCTAssertThrowsError(try StopPolicy.request(all: true)) { XCTAssertEqual($0 as? StopPolicyError, .confirmationRequired) }
-        XCTAssertThrowsError(try StopRequest(all: true)) { XCTAssertEqual($0 as? StopPolicyError, .confirmationRequired) }
+    @Test func testStopAllRequiresConfirmationAndEncodesOnlyAllTrue() throws {
+        #expect(throws: StopPolicyError.confirmationRequired, performing: { try StopPolicy.request(all: true) })
+        #expect(throws: StopPolicyError.confirmationRequired, performing: { try StopRequest(all: true) })
         let request = try StopPolicy.request(all: true, confirmed: true)
         let data = try JSONEncoder().encode(request)
-        XCTAssertEqual(String(data: data, encoding: .utf8), #"{"all":true}"#)
+        #expect(String(data: data, encoding: .utf8) == #"{"all":true}"#)
     }
 
-    func testInstanceStopEncodesNonEmptyID() throws {
+    @Test func testInstanceStopEncodesNonEmptyID() throws {
         let request = try StopPolicy.request(instanceId: "  instance-1  ")
         let data = try JSONEncoder().encode(request)
-        XCTAssertEqual(String(data: data, encoding: .utf8), #"{"instanceId":"instance-1"}"#)
+        #expect(String(data: data, encoding: .utf8) == #"{"instanceId":"instance-1"}"#)
     }
 }

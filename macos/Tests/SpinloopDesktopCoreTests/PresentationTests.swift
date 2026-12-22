@@ -1,22 +1,23 @@
 import Foundation
-import XCTest
+import Testing
 @testable import SpinloopDesktopCore
 
-final class PresentationTests: XCTestCase {
-    func testMissingStatisticsAreUnavailableNotZero() {
+@Suite
+struct PresentationTests {
+    @Test func testMissingStatisticsAreUnavailableNotZero() {
         let instance = EngineInstance(instanceId: "one", state: .running)
-        XCTAssertEqual(MenuPresentation.identity(instance), MenuPresentation.unavailable)
-        XCTAssertEqual(MenuPresentation.uptime(instance), MenuPresentation.unavailable)
+        #expect(MenuPresentation.identity(instance) == MenuPresentation.unavailable)
+        #expect(MenuPresentation.uptime(instance) == MenuPresentation.unavailable)
         let lines = MenuPresentation.metricsLines(nil)
-        XCTAssertTrue(lines.contains("Metrics: Unavailable"))
+        #expect(lines.contains("Metrics: Unavailable"))
         let emptyMetrics = EngineMetrics()
         let metricLines = MenuPresentation.metricsLines(emptyMetrics)
-        XCTAssertTrue(metricLines.contains("Speed: Unavailable"))
-        XCTAssertTrue(metricLines.contains("CPU: Unavailable"))
-        XCTAssertFalse(metricLines.contains("Speed: 0.0 tokens/s"))
+        #expect(metricLines.contains("Speed: Unavailable"))
+        #expect(metricLines.contains("CPU: Unavailable"))
+        #expect(!metricLines.contains("Speed: 0.0 tokens/s"))
     }
 
-    func testAvailableStatisticsAreFormatted() {
+    @Test func testAvailableStatisticsAreFormatted() {
         let instance = EngineInstance(instanceId: "one", state: .running, runner: "llamacpp", model: "org/model", uptimeSeconds: 65)
         let metrics = EngineMetrics(
             tokens: TokenStats(running: 2, generationTokens: 100),
@@ -25,9 +26,9 @@ final class PresentationTests: XCTestCase {
             speed: 12.5,
             promptProgress: 40
         )
-        XCTAssertEqual(MenuPresentation.identity(instance), "org/model · llamacpp")
-        XCTAssertEqual(MenuPresentation.uptime(instance), "1m 05s")
-        XCTAssertTrue(MenuPresentation.metricsLines(metrics).contains("Speed: 12.5 tokens/s"))
-        XCTAssertTrue(MenuPresentation.metricsLines(metrics).contains("CPU: 25%"))
+        #expect(MenuPresentation.identity(instance) == "org/model · llamacpp")
+        #expect(MenuPresentation.uptime(instance) == "1m 05s")
+        #expect(MenuPresentation.metricsLines(metrics).contains("Speed: 12.5 tokens/s"))
+        #expect(MenuPresentation.metricsLines(metrics).contains("CPU: 25%"))
     }
 }

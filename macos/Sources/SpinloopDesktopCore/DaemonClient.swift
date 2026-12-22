@@ -2,6 +2,8 @@ import Foundation
 
 public enum DaemonClientError: Error, Equatable, LocalizedError {
     case invalidURL(String)
+    case invalidAlias(String)
+    case aliasOperationUnsupported
     case invalidInstanceID
     case httpStatus(Int, String)
     case invalidResponse(String)
@@ -17,6 +19,11 @@ public enum DaemonClientError: Error, Equatable, LocalizedError {
             // Associated values are retained for source compatibility, but are
             // never rendered: a URL can contain userinfo or another secret.
             return "Invalid daemon address."
+        case .invalidAlias:
+            // Alias values can themselves be credential-bearing URLs or paths.
+            return "Invalid alias. Use a registered plain alias name, not a path or URL."
+        case .aliasOperationUnsupported:
+            return "This daemon client does not support alias operations."
         case .invalidInstanceID:
             return "An instance ID is required for this daemon request."
         case .httpStatus(let status, _):
@@ -43,11 +50,37 @@ public protocol HTTPTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
 }
 
+private final class DaemonURLSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Return the redirect response to the caller instead of following it.
+        // In particular, never forward daemon credentials or a start body to a
+        // different origin, including a remote plain-HTTP origin.
+        completionHandler(nil)
+    }
+}
+
 public struct URLSessionHTTPTransport: HTTPTransport {
     private let session: URLSession
+    private let redirectDelegate: DaemonURLSessionDelegate
 
     public init(session: URLSession = .shared) {
-        self.session = session
+        // A URLSession's delegate is fixed when it is created. Recreate the
+        // session with the injected configuration so custom URLProtocol and
+        // other configuration survives, while installing the no-redirect
+        // delegate required by every daemon transport.
+        let delegate = DaemonURLSessionDelegate()
+        self.redirectDelegate = delegate
+        self.session = URLSession(
+            configuration: session.configuration,
+            delegate: delegate,
+            delegateQueue: nil
+        )
     }
 
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
@@ -60,12 +93,26 @@ public protocol DaemonClient: Sendable {
     func status(instanceId: String) async throws -> EngineInstance
     func metrics(instanceId: String) async throws -> EngineMetrics
     func start(_ request: StartRequest) async throws -> StartResponse
+    func aliasMetadata(alias: String) async throws -> AliasMetadataResponse
+    func startAlias(alias: String) async throws -> AliasStartResponse
     func stop(_ request: StopRequest) async throws
 }
 
-/// Resolves a bearer token at request time. A long-lived client must not capture
-/// only the process environment: Spinloop's .env and ENV layers can supply the
-/// same token used by alias start.
+/// Existing instance-only clients remain source-compatible. They fail closed
+/// with a sanitised error unless they explicitly implement the alias operations.
+public extension DaemonClient {
+    func aliasMetadata(alias: String) async throws -> AliasMetadataResponse {
+        throw DaemonClientError.aliasOperationUnsupported
+    }
+
+    func startAlias(alias: String) async throws -> AliasStartResponse {
+        throw DaemonClientError.aliasOperationUnsupported
+    }
+}
+
+/// Resolves a bearer token at request time through the configured provider.
+/// Process or explicitly injected credentials remain in memory and are never
+/// persisted or included in request bodies, URLs, or logs.
 public protocol DaemonTokenProviding: Sendable {
     func token() async throws -> String?
 }
@@ -131,6 +178,21 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         return response
     }
 
+    public func aliasMetadata(alias: String) async throws -> AliasMetadataResponse {
+        let request = try await makeAliasRequest(.get, alias: alias, isStart: false)
+        let response: AliasMetadataResponse = try await send(request)
+        return response
+    }
+
+    public func startAlias(alias: String) async throws -> AliasStartResponse {
+        let request = try await makeAliasRequest(.post, alias: alias, isStart: true)
+        let response: AliasStartResponse = try await send(request)
+        guard let id = response.instanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+            throw DaemonClientError.missingInstanceID
+        }
+        return response
+    }
+
     public func stop(_ request: StopRequest) async throws {
         // StopRequest's initializer is the policy boundary. Revalidate here as
         // well so a decoded or manually constructed value cannot send an
@@ -159,6 +221,10 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
 
     private func send<T: Decodable>(_ method: Method, path: String, body: Data? = nil) async throws -> T {
         let request = try await makeRequest(method, path: path, body: body)
+        return try await send(request)
+    }
+
+    private func send<T: Decodable>(_ request: URLRequest) async throws -> T {
         let data = try await perform(request)
         do {
             return try decoder.decode(T.self, from: data)
@@ -169,7 +235,21 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         }
     }
 
+    private func makeAliasRequest(_ method: Method, alias: String, isStart: Bool) async throws -> URLRequest {
+        let name = try Self.validAlias(alias)
+        let escaped = try Self.escapeAlias(name)
+        let path = "/v1/aliases/\(escaped)" + (isStart ? "/start" : "")
+        // Alias start derives everything on the daemon. Never accept or encode
+        // a StartRequest, source, environment, or engine credential here.
+        let body = isStart ? Data("{}".utf8) : nil
+        return try await makeRequest(method, path: path, body: body)
+    }
+
     private func makeRequest(_ method: Method, path: String, body: Data? = nil) async throws -> URLRequest {
+        // Every operation, not just alias start, must pass this check before
+        // resolving a token or invoking the transport. Remote plain HTTP must
+        // never disclose a bearer token or an explicit engine credential.
+        try Self.preflightDaemonURL(baseURL)
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw DaemonClientError.invalidURL("")
         }
@@ -237,6 +317,86 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw DaemonClientError.invalidInstanceID }
         return trimmed
+    }
+
+    private static func validAlias(_ alias: String) throws -> String {
+        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed == alias,
+              !alias.contains("/"),
+              !alias.contains("\\"),
+              alias != ".",
+              alias != "..",
+              !alias.hasPrefix("-"),
+              alias.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              !alias.contains("://"),
+              !hasHTTPURLScheme(alias) else {
+            throw DaemonClientError.invalidAlias("")
+        }
+        return alias
+    }
+
+    private static func hasHTTPURLScheme(_ alias: String) -> Bool {
+        guard let colon = alias.firstIndex(of: ":") else { return false }
+        let scheme = alias[..<colon].lowercased()
+        return scheme == "http" || scheme == "https"
+    }
+
+    private static func preflightDaemonURL(_ url: URL) throws {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil,
+              components.password == nil,
+              let host = components.host,
+              !host.isEmpty,
+              components.query == nil,
+              components.fragment == nil else {
+            throw DaemonClientError.invalidURL("")
+        }
+        if scheme == "http" && !isLoopbackHost(host) {
+            throw DaemonClientError.invalidURL("")
+        }
+    }
+
+    private static func isLoopbackHost(_ host: String) -> Bool {
+        var normalized = host
+        if normalized.hasPrefix("[") && normalized.hasSuffix("]") {
+            normalized = String(normalized.dropFirst().dropLast())
+        }
+        if normalized.caseInsensitiveCompare("localhost") == .orderedSame {
+            return true
+        }
+        let lowercase = normalized.lowercased()
+        if lowercase == "::1" || lowercase == "0:0:0:0:0:0:0:1" {
+            return true
+        }
+        if lowercase.hasPrefix("::ffff:") {
+            return isLoopbackIPv4(String(lowercase.dropFirst(7)))
+        }
+        return isLoopbackIPv4(normalized)
+    }
+
+    private static func isLoopbackIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0] == "127" else { return false }
+        return parts.allSatisfy { part in
+            guard !part.isEmpty,
+                  part.allSatisfy({ $0.isNumber }),
+                  let value = Int(part) else {
+                return false
+            }
+            return (0...255).contains(value)
+        }
+    }
+
+    private static func escapeAlias(_ value: String) throws -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        guard let escaped = value.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw DaemonClientError.invalidAlias("")
+        }
+        return escaped
     }
 
     private static func escape(_ value: String) -> String {

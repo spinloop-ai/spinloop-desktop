@@ -1,56 +1,45 @@
 import Foundation
-import XCTest
+import Testing
 @testable import SpinloopDesktopCore
 
-private final class StubCLIExecutor: CLIExecutor, @unchecked Sendable {
+private final class AliasStarterTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
-    private var calls: [(URL, [String], [String: String])] = []
-    var result: CLIResult = CLIResult(status: 0)
-    var error: Error?
+    private var recorded: [URLRequest] = []
+    private let handler: (URLRequest) throws -> (Data, URLResponse)
 
-    var recordedCalls: [(URL, [String], [String: String])] {
+    init(handler: @escaping (URLRequest) throws -> (Data, URLResponse)) {
+        self.handler = handler
+    }
+
+    var requests: [URLRequest] {
         lock.lock()
         defer { lock.unlock() }
-        return calls
+        return recorded
     }
 
-    func execute(executable: URL, arguments: [String], environment: [String: String]) async throws -> CLIResult {
+    private func record(_ request: URLRequest) {
         lock.lock()
-        calls.append((executable, arguments, environment))
+        recorded.append(request)
         lock.unlock()
-        if let error { throw error }
-        return result
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        record(request)
+        return try handler(request)
     }
 }
 
-private struct StubAliasResolver: AliasResolving {
-    let request: StartRequest
-    let error: Error?
+@Suite
+final class AliasStarterTests {
+    private let temporaryDirectory: URL
 
-    func resolve(alias: Alias, cli: URL, configDirectory: String, environment: [String: String]) async throws -> StartRequest {
-        if let error { throw error }
-        return request
-    }
-}
-
-final class AliasStarterTests: XCTestCase {
-    private var temporaryDirectory: URL!
-
-    override func setUpWithError() throws {
+    init() throws {
         temporaryDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("AliasStarterTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
     }
 
-    override func tearDownWithError() throws {
-        if let temporaryDirectory { try? FileManager.default.removeItem(at: temporaryDirectory) }
-    }
-
-    private func writeSpinloop(_ contents: String) throws -> URL {
-        let url = temporaryDirectory.appendingPathComponent("Spinloop")
-        try Data(contents.utf8).write(to: url)
-        let config = try JSONSerialization.data(withJSONObject: ["aliases": ["registered": url.path]])
-        try config.write(to: temporaryDirectory.appendingPathComponent("config.json"))
-        return url
+    deinit {
+        try? FileManager.default.removeItem(at: temporaryDirectory)
     }
 
     private func response(_ request: URLRequest, status: Int = 200, body: String) -> (Data, URLResponse) {
@@ -58,197 +47,100 @@ final class AliasStarterTests: XCTestCase {
         return (Data(body.utf8), response)
     }
 
-    private func startWithLayeredResolver(
-        source: URL,
-        executor: StubCLIExecutor,
-        transport: FakeTransport,
-        environment: [String: String] = [:]
-    ) async throws -> StartResponse {
-        let starter = DaemonAliasStarter(
-            resolver: SpinloopAliasResolver(executor: executor),
+    private func client(baseURL: String = "http://127.0.0.1:4599", token: String? = nil, transport: any HTTPTransport) -> URLSessionDaemonClient {
+        URLSessionDaemonClient(
+            baseURL: URL(string: baseURL)!,
+            token: token,
             transport: transport
         )
-        return try await starter.start(
-            alias: Alias(name: "registered", reference: source.path),
-            cli: URL(fileURLWithPath: "/fake/spinloop"),
-            configDirectory: temporaryDirectory.path,
-            daemonURL: URL(string: "http://127.0.0.1:4599")!,
-            environment: environment
-        )
     }
 
-    func testResolvedAliasSendsDeployConfigToConfiguredDaemonURL() async throws {
-        let source = try writeSpinloop("""
-        PROVIDER llamacpp
-        MODEL org/model:Q8_0
-        ALIAS friendly
-        CONTEXT 128k
-        PARALLEL 2
-        PARAM ngl = 1
-        """)
-        let executor = StubCLIExecutor()
-        let transport = FakeTransport { request in
-            self.response(request, body: #"{"instanceId":"engine-7","state":"running","model":"org/model"}"#)
+    @Test func testAliasStartSendsOnlyAliasNameAndEmptyObject() async throws {
+        let transport = AliasStarterTransport { request in
+            self.response(request, body: #"{"instanceId":"engine-7","state":"running"}"#)
         }
-        let starter = DaemonAliasStarter(
-            resolver: SpinloopAliasResolver(executor: executor),
-            transport: transport
-        )
-        let response = try await starter.start(
-            alias: Alias(name: "registered", reference: source.path),
-            cli: URL(fileURLWithPath: "/fake/spinloop"),
-            configDirectory: temporaryDirectory.path,
-            daemonURL: URL(string: "http://127.0.0.1:4599")!,
-            environment: ["SPINLOOP_API_TOKEN": "secret"]
+        let starter = DaemonAliasStarter(client: client(token: "daemon-secret", transport: transport))
+        let alias = Alias(
+            name: "registered",
+            reference: "/tmp/private/Spinloop?token=source-secret"
         )
 
-        XCTAssertEqual(response.instanceId, "engine-7")
-        XCTAssertEqual(executor.recordedCalls.count, 1)
-        XCTAssertEqual(executor.recordedCalls[0].1, ["serve", source.path, "--dry-run"])
-        XCTAssertEqual(executor.recordedCalls[0].2["SPINLOOP_CONFIG_DIR"], temporaryDirectory.path)
-        XCTAssertEqual(transport.requests.count, 1)
-        let request = transport.requests[0]
-        XCTAssertEqual(request.url?.absoluteString, "http://127.0.0.1:4599/v1/start")
-        XCTAssertEqual(request.httpMethod, "POST")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret")
-        let body = try JSONDecoder().decode(StartRequest.self, from: request.httpBody!)
-        XCTAssertEqual(body.runner, "llamacpp")
-        XCTAssertEqual(body.modelId, "org/model")
-        XCTAssertEqual(body.quant, "Q8_0")
-        XCTAssertEqual(body.contextSize, 128_000)
-        XCTAssertEqual(body.parallel, 2)
-        XCTAssertEqual(body.servedModelName, "friendly")
-        XCTAssertTrue(body.serveArgs?.contains("--n-gpu-layers") == true)
+        let response = try await starter.start(alias: alias)
+
+        #expect(response.instanceId == "engine-7")
+        #expect(transport.requests.count == 1)
+        let request = try #require(transport.requests.first)
+        #expect(request.url?.path == "/v1/aliases/registered/start")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer daemon-secret")
+        let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+        #expect(body.isEmpty || body == "{}", "alias start must have an empty body")
+        for forbidden in [alias.reference, "source-secret", "daemon-secret", "engineApiKey", "environment", "serveArgs", "runner", "model"] {
+            #expect(!body.contains(forbidden), "alias start leaked \(forbidden)")
+        }
+        #expect(request.url?.absoluteString.contains("source-secret") != true)
+        #expect(request.url?.absoluteString.contains("daemon-secret") != true)
     }
 
-    func testDotEnvOnlyTokenAuthenticatesDaemonStart() async throws {
-        let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\n")
-        let dotEnv = source.deletingLastPathComponent().appendingPathComponent(".env")
-        try Data("SPINLOOP_API_TOKEN=dotenv-secret\n".utf8).write(to: dotEnv)
-        let executor = StubCLIExecutor()
-        let transport = FakeTransport { request in
-            self.response(request, body: #"{"instanceId":"engine-dotenv","state":"running"}"#)
-        }
-        let response = try await startWithLayeredResolver(
-            source: source,
-            executor: executor,
-            transport: transport
-        )
-        XCTAssertEqual(response.instanceId, "engine-dotenv")
-        XCTAssertEqual(executor.recordedCalls[0].2["SPINLOOP_API_TOKEN"], "dotenv-secret")
-        XCTAssertEqual(transport.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer dotenv-secret")
-        let configText = String(decoding: try Data(contentsOf: temporaryDirectory.appendingPathComponent("config.json")), as: UTF8.self)
-        XCTAssertFalse(configText.contains("dotenv-secret"))
-    }
-
-    func testENVOnlyTokenAuthenticatesDaemonStart() async throws {
-        let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\nENV SPINLOOP_API_TOKEN=env-secret\n")
-        let executor = StubCLIExecutor()
-        let transport = FakeTransport { request in
-            self.response(request, body: #"{"instanceId":"engine-env","state":"running"}"#)
-        }
-        let response = try await startWithLayeredResolver(
-            source: source,
-            executor: executor,
-            transport: transport
-        )
-        XCTAssertEqual(response.instanceId, "engine-env")
-        XCTAssertEqual(executor.recordedCalls[0].2["SPINLOOP_API_TOKEN"], "env-secret")
-        XCTAssertEqual(transport.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer env-secret")
-    }
-
-    func testLayeredTokenAuthenticationFailureIsPropagatedWithoutLeakingToken() async throws {
-        let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\n")
-        let dotEnv = source.deletingLastPathComponent().appendingPathComponent(".env")
-        try Data("SPINLOOP_API_TOKEN=dotenv-secret\n".utf8).write(to: dotEnv)
-        let executor = StubCLIExecutor()
-        let transport = FakeTransport { request in
-            self.response(request, status: 401, body: #"{"error":"bad token dotenv-secret"}"#)
-        }
-        do {
-            _ = try await startWithLayeredResolver(
-                source: source,
-                executor: executor,
-                transport: transport
-            )
-            XCTFail("authentication failure was reported as success")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("HTTP 401"))
-            XCTAssertFalse(error.localizedDescription.contains("bad token"))
-            XCTAssertFalse(error.localizedDescription.contains("dotenv-secret"))
-        }
-        XCTAssertEqual(transport.requests.count, 1)
-        XCTAssertEqual(transport.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer dotenv-secret")
-    }
-
-    func testAliasResolutionFailureSendsNoRequest() async throws {
-        let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\n")
-        try FileManager.default.removeItem(at: temporaryDirectory.appendingPathComponent("config.json"))
-        let executor = StubCLIExecutor()
-        let transport = FakeTransport { request in self.response(request, body: "{}") }
-        let starter = DaemonAliasStarter(
-            resolver: SpinloopAliasResolver(executor: executor),
-            transport: transport
-        )
-        do {
-            _ = try await starter.start(
-                alias: Alias(name: "registered", reference: source.path),
-                cli: URL(fileURLWithPath: "/fake/spinloop"),
-                configDirectory: temporaryDirectory.path,
-                daemonURL: URL(string: "http://127.0.0.1:4599")!,
-                environment: [:]
-            )
-            XCTFail("alias resolution failure was reported as success")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("not registered"))
-        }
-        XCTAssertTrue(transport.requests.isEmpty)
-    }
-
-    func testProcessExitFailureIsGenericAndSendsNoRequest() async throws {
-        let source = try writeSpinloop("PROVIDER llamacpp\nMODEL org/model\n")
-        let cli = temporaryDirectory.appendingPathComponent("spinloop-failing")
-        try Data("#!/bin/sh\nprintf 'daemon alias failed' >&2\nexit 7\n".utf8).write(to: cli)
+    @Test func testAliasStartDoesNotExecuteReferenceAsCLI() async throws {
+        let marker = temporaryDirectory.appendingPathComponent("cli-invoked")
+        let cli = temporaryDirectory.appendingPathComponent("spinloop")
+        let script = "#!/bin/sh\nprintf invoked > '\(marker.path)'\n"
+        try Data(script.utf8).write(to: cli)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
-        let transport = FakeTransport { request in self.response(request, body: "{}") }
-        let starter = DaemonAliasStarter(transport: transport)
-        do {
-            _ = try await starter.start(
-                alias: Alias(name: "registered", reference: source.path),
-                cli: cli,
-                configDirectory: temporaryDirectory.path,
-                daemonURL: URL(string: "http://127.0.0.1:4599")!,
-                environment: ["PATH": "/bin:/usr/bin"]
-            )
-            XCTFail("process failure was reported as success")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("exit status 7"))
-            XCTAssertFalse(error.localizedDescription.contains("daemon alias failed"))
+        let transport = AliasStarterTransport { request in
+            self.response(request, body: #"{"instanceId":"engine-no-cli","state":"running"}"#)
         }
-        XCTAssertTrue(transport.requests.isEmpty)
+        let starter = DaemonAliasStarter(client: client(transport: transport))
+
+        _ = try await starter.start(alias: Alias(name: "registered", reference: cli.path))
+
+        #expect(!FileManager.default.fileExists(atPath: marker.path), "the app invoked the alias reference as a process")
+        #expect(transport.requests.count == 1)
     }
 
-    func testDaemonHTTPFailureIsPropagated() async throws {
-        let transport = FakeTransport { request in
-            self.response(request, status: 500, body: #"{"error":"daemon refused start"}"#)
+    @Test func testRemotePlainHTTPIsRejectedBeforeTransport() async throws {
+        let transport = AliasStarterTransport { request in
+            self.response(request, body: #"{"instanceId":"should-not-start","state":"running"}"#)
         }
         let starter = DaemonAliasStarter(
-            resolver: StubAliasResolver(request: StartRequest(runner: "llamacpp", modelId: "org/model"), error: nil),
-            transport: transport
+            client: client(baseURL: "http://daemon.example.com:4242", token: "remote-secret", transport: transport)
         )
-        do {
-            _ = try await starter.start(
-                alias: Alias(name: "registered", reference: "/unused"),
-                cli: URL(fileURLWithPath: "/fake/spinloop"),
-                configDirectory: temporaryDirectory.path,
-                daemonURL: URL(string: "http://127.0.0.1:4599")!,
-                environment: [:]
-            )
-            XCTFail("HTTP failure was reported as success")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("HTTP 500"))
-            XCTAssertFalse(error.localizedDescription.contains("daemon refused start"))
+
+        let error = await #expect(throws: DaemonClientError.self, performing: {
+            _ = try await starter.start(alias: Alias(name: "registered", reference: "/tmp/Spinloop"))
+        })
+        #expect(error?.localizedDescription.contains("daemon.example.com") == false)
+        #expect(error?.localizedDescription.contains("remote-secret") == false)
+        #expect(transport.requests.isEmpty, "invalid remote endpoint reached the transport")
+    }
+
+    @Test func testAuthenticationFailureIsSanitised() async throws {
+        let secret = "daemon-secret"
+        let transport = AliasStarterTransport { request in
+            self.response(request, status: 401, body: #"{"error":"bad token daemon-secret"}"#)
         }
-        XCTAssertEqual(transport.requests.count, 1)
+        let starter = DaemonAliasStarter(client: client(token: secret, transport: transport))
+
+        let error = await #expect(throws: DaemonClientError.self, performing: {
+            _ = try await starter.start(alias: Alias(name: "registered", reference: "/tmp/Spinloop"))
+        })
+        #expect(error?.localizedDescription.contains("HTTP 401") == true)
+        #expect(error?.localizedDescription.contains("bad token") == false)
+        #expect(error?.localizedDescription.contains(secret) == false)
+        #expect(transport.requests.count == 1)
+        #expect(transport.requests[0].value(forHTTPHeaderField: "Authorization") == "Bearer \(secret)")
+    }
+
+    @Test func testMissingInstanceIDIsRejected() async throws {
+        let transport = AliasStarterTransport { request in
+            self.response(request, body: #"{"state":"running"}"#)
+        }
+        let starter = DaemonAliasStarter(client: client(transport: transport))
+
+        let error = await #expect(throws: DaemonClientError.self, performing: {
+            _ = try await starter.start(alias: Alias(name: "registered", reference: "/tmp/Spinloop"))
+        })
+        #expect(error?.localizedDescription.contains("instance ID") == true)
     }
 }

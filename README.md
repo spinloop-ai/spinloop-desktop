@@ -4,7 +4,7 @@ Desktop companions for Spinloop, starting with a native macOS menu-bar app for l
 
 ## macOS menu-bar app
 
-The SwiftPM app under [`macos/`](macos/) provides engine instance status and metrics, machine-local alias controls, explicit CLI/config discovery for GUI and launchd processes, and safe start/stop controls. It uses the multi-engine daemon contract vendored at [`macos/Contracts/openapi.yaml`](macos/Contracts/openapi.yaml).
+The SwiftPM app under [`macos/`](macos/) provides engine instance status and metrics, daemon-local alias controls, explicit config discovery for GUI and launchd processes, and safe start/stop controls. It uses the multi-engine daemon contract vendored at [`macos/Contracts/openapi.yaml`](macos/Contracts/openapi.yaml); alias resolution and engine credentials remain on the daemon.
 
 ```sh
 cd macos

@@ -8,7 +8,6 @@ public final class MenuBarController: NSObject {
     public let client: DaemonClient
     public let starter: AliasStarter
     public let pollingIntervalNanoseconds: UInt64
-    private let layeredTokenProvider: LayeredDaemonTokenProvider?
 
     public private(set) var aliases: [Alias] = []
     public private(set) var instances: [EngineInstance] = []
@@ -43,22 +42,19 @@ public final class MenuBarController: NSObject {
             ?? environment["SPINLOOP_DAEMON_URL"]
             ?? "http://127.0.0.1:4242"
         let baseURL = URL(string: address) ?? URL(string: "http://127.0.0.1:4242")!
-        let initialDirectory = (try? ConfigurationDiscovery.directory(
-            explicit: defaults.string(forKey: AppSettings.configDirectoryKey),
-            environment: environment
-        )) ?? environment["SPINLOOP_CONFIG_DIR"]
-            ?? (NSHomeDirectory() as NSString).appendingPathComponent(".config/spinloop")
-        let provider = LayeredDaemonTokenProvider(
-            environment: environment,
-            configDirectory: initialDirectory
-        )
-        self.layeredTokenProvider = provider
-        self.client = client ?? URLSessionDaemonClient(
-            baseURL: baseURL,
-            tokenProvider: provider,
-            transport: daemonTransport ?? URLSessionHTTPTransport()
-        )
-        self.starter = starter ?? DaemonAliasStarter()
+        let resolvedClient: any DaemonClient
+        if let client {
+            resolvedClient = client
+        } else {
+            let provider = ProcessDaemonTokenProvider(environment: environment)
+            resolvedClient = URLSessionDaemonClient(
+                baseURL: baseURL,
+                tokenProvider: provider,
+                transport: daemonTransport ?? URLSessionHTTPTransport()
+            )
+        }
+        self.client = resolvedClient
+        self.starter = starter ?? DaemonAliasStarter(client: resolvedClient)
         super.init()
         menu.title = "Spinloop"
     }
@@ -103,7 +99,6 @@ public final class MenuBarController: NSObject {
                 environment: environment
             )
             aliases = try AliasStore.load(directory: directory)
-            layeredTokenProvider?.update(configDirectory: directory)
             aliasErrorMessage = nil
         } catch {
             aliases = []
@@ -200,28 +195,11 @@ public final class MenuBarController: NSObject {
     @discardableResult
     public func startAlias(_ alias: Alias) -> Task<Void, Never> {
         lastStartedInstanceID = nil
-        layeredTokenProvider?.select(alias: alias)
         return Task { @MainActor in
             do {
-                let cli = try CLIDiscovery.resolve(
-                    explicit: defaults.string(forKey: AppSettings.cliPathKey),
-                    environment: environment
-                )
-                let directory = try ConfigurationDiscovery.directory(
-                    explicit: defaults.string(forKey: AppSettings.configDirectoryKey),
-                    environment: environment
-                )
-                layeredTokenProvider?.update(configDirectory: directory)
-                layeredTokenProvider?.select(alias: alias)
-                let response = try await starter.start(
-                    alias: alias,
-                    cli: cli,
-                    configDirectory: directory,
-                    daemonURL: clientBaseURL,
-                    environment: environment
-                )
+                let response = try await starter.start(alias: alias)
                 guard let id = response.instanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
-                    throw DaemonClientError.invalidResponse("start response did not include an instanceId")
+                    throw DaemonClientError.missingInstanceID
                 }
                 lastStartedInstanceID = id
                 aliasErrorMessage = nil
@@ -235,13 +213,6 @@ public final class MenuBarController: NSObject {
                 rebuildMenu()
             }
         }
-    }
-
-    private var clientBaseURL: URL {
-        let address = defaults.string(forKey: AppSettings.daemonURLKey)
-            ?? environment["SPINLOOP_DAEMON_URL"]
-            ?? "http://127.0.0.1:4242"
-        return URL(string: address) ?? URL(string: "http://127.0.0.1:4242")!
     }
 
     private func rebuildMenu() {
@@ -295,9 +266,6 @@ public final class MenuBarController: NSObject {
         let reload = NSMenuItem(title: "Reload Aliases", action: #selector(reloadAliasesItem), keyEquivalent: "")
         reload.target = self
         menu.addItem(reload)
-        let chooseCLI = NSMenuItem(title: "Choose Spinloop CLI…", action: #selector(chooseCLI), keyEquivalent: "")
-        chooseCLI.target = self
-        menu.addItem(chooseCLI)
         let chooseConfig = NSMenuItem(title: "Choose Config Directory…", action: #selector(chooseConfigDirectory), keyEquivalent: "")
         chooseConfig.target = self
         menu.addItem(chooseConfig)
@@ -338,17 +306,6 @@ public final class MenuBarController: NSObject {
         reloadAliases()
     }
 
-    @objc private func chooseCLI() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.message = "Choose the Spinloop CLI executable"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        defaults.set(url.path, forKey: AppSettings.cliPathKey)
-        reloadAliases()
-    }
-
     @objc private func chooseConfigDirectory() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -367,7 +324,6 @@ public final class MenuBarController: NSObject {
 }
 
 public enum AppSettings {
-    public static let cliPathKey = "spinloop.cliPath"
     public static let configDirectoryKey = "spinloop.configDirectory"
     public static let daemonURLKey = "spinloop.daemonURL"
 }
