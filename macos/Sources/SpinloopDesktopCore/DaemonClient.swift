@@ -2,6 +2,7 @@ import Foundation
 
 public enum DaemonClientError: Error, Equatable, LocalizedError {
     case invalidURL(String)
+    case remoteHTTPURL
     case invalidAlias(String)
     case aliasOperationUnsupported
     case invalidInstanceID
@@ -19,6 +20,8 @@ public enum DaemonClientError: Error, Equatable, LocalizedError {
             // Associated values are retained for source compatibility, but are
             // never rendered: a URL can contain userinfo or another secret.
             return "Invalid daemon address."
+        case .remoteHTTPURL:
+            return "Remote daemon addresses must use HTTPS. Use an HTTPS URL for a remote daemon or loopback HTTP for a local daemon."
         case .invalidAlias:
             // Alias values can themselves be credential-bearing URLs or paths.
             return "Invalid alias. Use a registered plain alias name, not a path or URL."
@@ -355,7 +358,7 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
             throw DaemonClientError.invalidURL("")
         }
         if scheme == "http" && !isLoopbackHost(host) {
-            throw DaemonClientError.invalidURL("")
+            throw DaemonClientError.remoteHTTPURL
         }
     }
 

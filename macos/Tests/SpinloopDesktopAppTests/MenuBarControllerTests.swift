@@ -203,6 +203,23 @@ struct MenuBarControllerTests {
         #expect(controller.errorMessage?.contains("HTTP 500") == true)
     }
 
+    @Test func testRemoteHTTPURLProducesActionableMenuWarning() async {
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        defaults.set("http://daemon.example.com:4242", forKey: AppSettings.daemonURLKey)
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: defaults,
+            environment: [:],
+            daemonTransport: transport
+        )
+
+        await controller.refresh().value
+
+        #expect(controller.errorMessage?.contains("HTTPS") == true)
+        #expect(controller.errorMessage?.contains("daemon.example.com") != true)
+        #expect(transport.requests.isEmpty)
+    }
+
     @Test func testMissingInstanceIDDoesNotEnableStop() async {
         let client = FakeDaemonClient()
         client.instances = [EngineInstance(instanceId: nil, state: .running)]

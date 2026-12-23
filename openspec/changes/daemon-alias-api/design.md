@@ -38,14 +38,14 @@ The production daemon client uses the existing injected token-provider seam, wit
 
 ### Transport preflight and error boundary
 
-Before any daemon operation, the shared client rejects credential-bearing daemon URLs and non-loopback plain HTTP before token resolution or transport. Loopback HTTP is allowed for local development and the default daemon. Redirect following is disabled: a redirect response is surfaced as a sanitised non-2xx error rather than forwarding credentials or a start body to an unchecked destination. All daemon responses use the same sanitised error boundary: non-2xx bodies and transport/decoder diagnostics are withheld, while the HTTP status remains available for actionable UI text. The vendored OpenAPI snapshot and parsed contract tests are updated with the alias routes and allow-listed schemas.
+Before any daemon operation, the shared client rejects credential-bearing daemon URLs and non-loopback plain HTTP before token resolution or transport. Loopback HTTP is allowed for local development and the default daemon. A remote `http://` URL produces an actionable localized warning that remote daemon addresses must use HTTPS; the URL itself is never rendered. Redirect following is disabled: a redirect response is surfaced as a sanitised non-2xx error rather than forwarding credentials or a start body to an unchecked destination. All daemon responses use the same sanitised error boundary: non-2xx bodies and transport/decoder diagnostics are withheld, while the HTTP status remains available for actionable UI text. The vendored OpenAPI snapshot and parsed contract tests are updated with the alias routes and allow-listed schemas.
 
 ## Risks / Trade-offs
 
 - **Remote alias names differ from local menu names** → the daemon returns a sanitised not-found/resolution error; users must register the same alias on that daemon. No local source fallback is attempted.
 - **Launchd token configuration changes** → supply `SPINLOOP_API_TOKEN` in the launch environment or inject a token provider; the app does not read engine credentials or persist tokens.
 - **Contract drift** → update the vendored OpenAPI snapshot and run parsed contract tests plus the full Swift suite in CI.
-- **Plain HTTP remote endpoints** → fail closed before transport, with a generic error that does not disclose the URL.
+- **Plain HTTP remote endpoints** → fail closed before transport with an actionable HTTPS warning that does not disclose the URL.
 
 ## Migration Plan
 

@@ -50,6 +50,10 @@ The shared app client SHALL require HTTPS for every non-loopback daemon endpoint
 - **WHEN** an allowed daemon endpoint returns a redirect
 - **THEN** the app surfaces a sanitised error without following the redirect or forwarding credentials
 
+#### Scenario: Remote HTTP URL warns the user
+- **WHEN** the configured daemon URL is non-loopback plain HTTP
+- **THEN** the menu presents an actionable HTTPS warning and no request or token resolution occurs
+
 #### Scenario: Remote HTTPS is used
 - **WHEN** the configured daemon URL is non-loopback HTTPS and the caller supplies the daemon token through the token provider
 - **THEN** the app sends the alias request with bearer authentication and without putting the token in the URL or request body

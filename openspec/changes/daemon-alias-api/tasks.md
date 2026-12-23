@@ -3,12 +3,12 @@
 ## 1. Daemon alias contract and client
 
 - [x] 1.1 Update `macos/Contracts/openapi.yaml` with the alias metadata/start routes, empty start request, allow-listed response schemas, authentication, and remote TLS behaviour; verify parsed contract tests cover the new routes and detect drift
-- [x] 1.2 Add alias metadata/start models and `DaemonClient` operations with alias validation, path escaping, empty-body start, instance-ID validation, all-operation remote HTTP preflight, redirect refusal, and sanitised errors; verify fake-transport tests prove exact requests and no request on invalid input or redirect
+- [x] 1.2 Add alias metadata/start models and `DaemonClient` operations with alias validation, path escaping, empty-body start, instance-ID validation, all-operation remote HTTP preflight, an actionable remote-HTTP warning, redirect refusal, and sanitised errors; verify fake-transport tests prove exact requests and no request on invalid input or redirect
 
 ## 2. Desktop start and authentication migration
 
 - [x] 2.1 Replace the Swift/CLI alias starter with direct daemon alias API calls and remove its dependency on `SpinloopAliasResolver`; verify starter tests prove no CLI/process or local source/credential export and preserve bearer authentication and error redaction
-- [x] 2.2 Update the menu controller and token provider so alias start does not discover or execute a CLI and token resolution does not parse Spinloop configuration; verify controller tests cover direct alias start, remote endpoint rejection, and unchanged instance refresh/stop behaviour
+- [x] 2.2 Update the menu controller and token provider so alias start does not discover or execute a CLI and token resolution does not parse Spinloop configuration; verify controller tests cover direct alias start, the actionable remote-HTTP warning, and unchanged instance refresh/stop behaviour
 
 ## 3. Cleanup and integration verification
 

@@ -8,7 +8,7 @@ The desktop app currently duplicates Spinloop's alias parser and deployment deri
 
 - Replace CLI-based alias resolution and `POST /v1/start` with `GET /v1/aliases/{alias}` and `POST /v1/aliases/{alias}/start` on the configured daemon.
 - Send only the alias name and an empty start object; the daemon resolves its own local Spinloop, environment, presets, and per-instance credentials.
-- Keep daemon authentication and sanitised error handling, and document the TLS requirement for remote daemon access.
+- Keep daemon authentication and sanitised error handling, document the TLS requirement for remote daemon access, and warn explicitly when a remote URL uses `http://`.
 - Remove the obsolete Swift resolver and its process-based tests while retaining the existing instance status, metrics, and explicit stop behaviour.
 
 ## Capabilities

@@ -353,12 +353,14 @@ struct DaemonClientTests {
         let secret = "url-secret"
         let transport = FakeTransport { request in self.response(request, body: "{}") }
         let invalidURLs = [
-            "http://example.com:4242",
-            "http://192.168.1.20:4242",
-            "http://127.0.0.1.evil.example:4242",
             "https://user:\(secret)@example.com",
             "http://user:\(secret)@127.0.0.1:4242",
             "ftp://127.0.0.1:4242"
+        ]
+        let remotePlainHTTPURLs = [
+            "http://example.com:4242",
+            "http://192.168.1.20:4242",
+            "http://127.0.0.1.evil.example:4242"
         ]
 
         for value in invalidURLs {
@@ -369,11 +371,21 @@ struct DaemonClientTests {
             #expect(error?.localizedDescription.contains(secret) == false)
             #expect(error?.localizedDescription.contains(value) == false)
         }
+        for value in remotePlainHTTPURLs {
+            let client = URLSessionDaemonClient(baseURL: try #require(URL(string: value)), token: secret, transport: transport)
+            let error = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
+                _ = try await client.aliasMetadata(alias: "registered")
+            })
+            #expect(error?.localizedDescription.contains("HTTPS") == true)
+            #expect(error?.localizedDescription.contains(secret) == false)
+            #expect(error?.localizedDescription.contains(value) == false)
+        }
 
         let remoteClient = URLSessionDaemonClient(baseURL: URL(string: "http://example.com:4242")!, token: secret, transport: transport)
-        let remoteError = await #expect(throws: DaemonClientError.invalidURL(""), performing: {
+        let remoteError = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await remoteClient.startAlias(alias: "registered")
         })
+        #expect(remoteError?.localizedDescription.contains("HTTPS") == true)
         #expect(remoteError?.localizedDescription.contains(secret) == false)
         #expect(transport.requests.count == 0, "invalid daemon URLs must not perform network I/O")
     }
@@ -386,25 +398,25 @@ struct DaemonClientTests {
             transport: transport
         )
 
-        _ = await #expect(throws: DaemonClientError.invalidURL(""), performing: {
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.listInstances()
         })
-        _ = await #expect(throws: DaemonClientError.invalidURL(""), performing: {
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.status(instanceId: "one")
         })
-        _ = await #expect(throws: DaemonClientError.invalidURL(""), performing: {
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.metrics(instanceId: "one")
         })
-        _ = await #expect(throws: DaemonClientError.invalidURL(""), performing: {
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.start(StartRequest(runner: "llamacpp", modelId: "org/model"))
         })
-        _ = await #expect(throws: DaemonClientError.invalidURL(""), performing: {
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.aliasMetadata(alias: "registered")
         })
-        _ = await #expect(throws: DaemonClientError.invalidURL(""), performing: {
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.startAlias(alias: "registered")
         })
-        _ = await #expect(throws: DaemonClientError.invalidURL(""), performing: {
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             try await client.stop(StopPolicy.request(instanceId: "one"))
         })
 
