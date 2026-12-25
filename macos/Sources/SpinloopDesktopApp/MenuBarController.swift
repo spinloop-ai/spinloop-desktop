@@ -8,6 +8,7 @@ public final class MenuBarController: NSObject {
     public let client: DaemonClient
     public let starter: AliasStarter
     public let pollingIntervalNanoseconds: UInt64
+    public private(set) var logWindowController: LogWindowController?
 
     public private(set) var aliases: [Alias] = []
     public private(set) var instances: [EngineInstance] = []
@@ -33,11 +34,13 @@ public final class MenuBarController: NSObject {
         defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         pollingIntervalNanoseconds: UInt64 = 5_000_000_000,
-        daemonTransport: (any HTTPTransport)? = nil
+        daemonTransport: (any HTTPTransport)? = nil,
+        logWindowController: LogWindowController? = nil
     ) {
         self.defaults = defaults
         self.environment = environment
         self.pollingIntervalNanoseconds = pollingIntervalNanoseconds
+        self.logWindowController = logWindowController
         let address = defaults.string(forKey: AppSettings.daemonURLKey)
             ?? environment["SPINLOOP_DAEMON_URL"]
             ?? "http://127.0.0.1:4242"
@@ -56,6 +59,9 @@ public final class MenuBarController: NSObject {
         self.client = resolvedClient
         self.starter = starter ?? DaemonAliasStarter(client: resolvedClient)
         super.init()
+        if self.logWindowController == nil {
+            self.logWindowController = LogWindowController(client: resolvedClient)
+        }
         menu.title = "Spinloop"
     }
 
@@ -193,6 +199,11 @@ public final class MenuBarController: NSObject {
     }
 
     @discardableResult
+    public func showLogs(_ instanceId: String) -> Task<Void, Never> {
+        logWindowController?.show(instanceId: instanceId) ?? Task {}
+    }
+
+    @discardableResult
     public func startAlias(_ alias: Alias) -> Task<Void, Never> {
         lastStartedInstanceID = nil
         return Task { @MainActor in
@@ -242,6 +253,10 @@ public final class MenuBarController: NSObject {
                     stop.target = self
                     stop.representedObject = id
                     menu.addItem(stop)
+                    let logs = NSMenuItem(title: "View Logs…", action: #selector(viewLogsItem(_:)), keyEquivalent: "")
+                    logs.target = self
+                    logs.representedObject = id
+                    menu.addItem(logs)
                 }
                 menu.addItem(NSMenuItem.separator())
             }
@@ -289,6 +304,11 @@ public final class MenuBarController: NSObject {
     @objc private func stopInstanceItem(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         _ = stopInstance(id)
+    }
+
+    @objc private func viewLogsItem(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        _ = showLogs(id)
     }
 
     @objc private func confirmStopAll() {

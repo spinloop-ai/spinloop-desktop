@@ -125,6 +125,67 @@ struct DaemonClientTests {
         #expect(transport.requests.map { $0.url?.path } == ["/v1/engines", "/v1/engines/one", "/v1/engines/one/metrics"])
     }
 
+    @Test func testLogsUsesEscapedInstanceRouteAndDecodesAllowListedFields() async throws {
+        let transport = FakeTransport { request in
+            self.response(request, body: #"{"content":"crash-output","nextOffset":42,"size":100,"missing":false,"staleOffset":true,"path":"/private/host-log"}"#)
+        }
+        let client = URLSessionDaemonClient(
+            baseURL: URL(string: "http://127.0.0.1:4242")!,
+            token: "daemon-secret",
+            transport: transport
+        )
+
+        let logs = try await client.logs(instanceId: "engine/one")
+
+        #expect(logs.content == "crash-output")
+        #expect(logs.nextOffset == 42)
+        #expect(logs.size == 100)
+        #expect(logs.missing == false)
+        #expect(logs.staleOffset == true)
+        let request = try #require(transport.requests.first)
+        #expect(request.url?.absoluteString == "http://127.0.0.1:4242/v1/engines/engine%2Fone/logs")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer daemon-secret")
+        let encoded = String(data: try JSONEncoder().encode(logs), encoding: .utf8) ?? ""
+        #expect(!encoded.contains("/private/host-log"))
+    }
+
+    @Test func testLogsDecodesMissingAndRejectsBlankIdentity() async throws {
+        let transport = FakeTransport { request in
+            self.response(request, body: #"{"content":"","nextOffset":0,"size":0,"missing":true}"#)
+        }
+        let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, transport: transport)
+
+        let logs = try await client.logs(instanceId: "one")
+        #expect(logs.missing == true)
+        _ = await #expect(throws: DaemonClientError.invalidInstanceID, performing: {
+            _ = try await client.logs(instanceId: " ")
+        })
+        #expect(transport.requests.count == 1)
+    }
+
+    @Test func testLogsRejectsRemoteHTTPAndWithholdsFailureDetails() async throws {
+        let remoteTransport = FakeTransport { request in self.response(request, body: "{}") }
+        let remoteClient = URLSessionDaemonClient(
+            baseURL: URL(string: "http://daemon.example.com:4242")!,
+            token: "remote-secret",
+            transport: remoteTransport
+        )
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
+            _ = try await remoteClient.logs(instanceId: "one")
+        })
+        #expect(remoteTransport.requests.isEmpty)
+
+        let secret = "log-response-secret"
+        let transport = FakeTransport { request in
+            self.response(request, status: 500, body: "{\"error\":\"\(secret)\"}")
+        }
+        let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, transport: transport)
+        let error = await #expect(throws: DaemonClientError.httpStatus(500, ""), performing: {
+            _ = try await client.logs(instanceId: "one")
+        })
+        #expect(error?.localizedDescription.contains(secret) != true)
+    }
+
     @Test func testStopSendsExplicitBodyAndRejectsInvalidDecodedRequest() async throws {
         let transport = FakeTransport { request in self.response(request, body: "{}") }
         let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, transport: transport)

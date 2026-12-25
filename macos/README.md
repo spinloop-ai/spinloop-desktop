@@ -37,4 +37,6 @@ The app refreshes every five seconds using the instance list plus per-instance m
 
 Start, list, metrics, and stop use the configured daemon token provider. Daemon error responses and transport details are withheld from the UI; only generic HTTP status or connection diagnostics are shown. The app does not stop or replace another engine. Instance stop sends a non-empty `instanceId` to `POST /v1/stop`. **Stop All Engines…** is a separate destructive action and sends `{ "all": true }` only after the confirmation alert. Empty, blank, or ambiguous requests are rejected without network I/O. Quitting the app does not issue a stop request.
 
+**View Logs…** is available for every identified running, stopped, or crashed instance. It opens a native macOS window containing the bounded tail returned by `GET /v1/engines/{instanceId}/logs`; **Refresh** reads a new tail on demand, with no background polling. Missing logs are reported distinctly, and request failures use sanitised diagnostics. The app does not read the daemon's log file directly or display its local `logPath`.
+
 The app intentionally targets the multi-engine contract only; it does not emulate the retired singular status, metrics, logs, or deploy-config API.

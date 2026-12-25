@@ -266,6 +266,25 @@ public struct EngineMetrics: Codable, Equatable, Sendable {
     }
 }
 
+/// A bounded slice of one instance's captured output. The daemon's local log
+/// path is deliberately not modelled: the app displays log content, never the
+/// file location or any other response field that could disclose host details.
+public struct LogsResponse: Codable, Equatable, Sendable {
+    public var content: String
+    public var nextOffset: Int64
+    public var size: Int64
+    public var missing: Bool?
+    public var staleOffset: Bool?
+
+    public init(content: String, nextOffset: Int64, size: Int64, missing: Bool? = nil, staleOffset: Bool? = nil) {
+        self.content = content
+        self.nextOffset = nextOffset
+        self.size = size
+        self.missing = missing
+        self.staleOffset = staleOffset
+    }
+}
+
 public struct StartRequest: Codable, Equatable, Sendable {
     public var runner: String
     public var modelId: String?

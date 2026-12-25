@@ -5,6 +5,7 @@ public enum DaemonClientError: Error, Equatable, LocalizedError {
     case remoteHTTPURL
     case invalidAlias(String)
     case aliasOperationUnsupported
+    case logsOperationUnsupported
     case invalidInstanceID
     case httpStatus(Int, String)
     case invalidResponse(String)
@@ -27,6 +28,8 @@ public enum DaemonClientError: Error, Equatable, LocalizedError {
             return "Invalid alias. Use a registered plain alias name, not a path or URL."
         case .aliasOperationUnsupported:
             return "This daemon client does not support alias operations."
+        case .logsOperationUnsupported:
+            return "This daemon client does not support log operations."
         case .invalidInstanceID:
             return "An instance ID is required for this daemon request."
         case .httpStatus(let status, _):
@@ -95,6 +98,7 @@ public protocol DaemonClient: Sendable {
     func listInstances() async throws -> [EngineInstance]
     func status(instanceId: String) async throws -> EngineInstance
     func metrics(instanceId: String) async throws -> EngineMetrics
+    func logs(instanceId: String) async throws -> LogsResponse
     func start(_ request: StartRequest) async throws -> StartResponse
     func aliasMetadata(alias: String) async throws -> AliasMetadataResponse
     func startAlias(alias: String) async throws -> AliasStartResponse
@@ -110,6 +114,10 @@ public extension DaemonClient {
 
     func startAlias(alias: String) async throws -> AliasStartResponse {
         throw DaemonClientError.aliasOperationUnsupported
+    }
+
+    func logs(instanceId: String) async throws -> LogsResponse {
+        throw DaemonClientError.logsOperationUnsupported
     }
 }
 
@@ -167,6 +175,11 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
     public func metrics(instanceId: String) async throws -> EngineMetrics {
         let id = try Self.validInstanceID(instanceId)
         return try await send(.get, path: "/v1/engines/\(Self.escape(id))/metrics")
+    }
+
+    public func logs(instanceId: String) async throws -> LogsResponse {
+        let id = try Self.validInstanceID(instanceId)
+        return try await send(.get, path: "/v1/engines/\(Self.escape(id))/logs")
     }
 
     public func start(_ request: StartRequest) async throws -> StartResponse {

@@ -102,6 +102,7 @@ struct ContractTests {
             ("/v1/engines", "get", "#/components/schemas/EngineListResponse"),
             ("/v1/engines/{instanceId}", "get", "#/components/schemas/StatusResponse"),
             ("/v1/engines/{instanceId}/metrics", "get", "#/components/schemas/Stats"),
+            ("/v1/engines/{instanceId}/logs", "get", "#/components/schemas/LogsResponse"),
             ("/v1/start", "post", "#/components/schemas/StatusResponse"),
             ("/v1/stop", "post", "#/components/schemas/StopResponse")
         ]
@@ -228,6 +229,18 @@ struct ContractTests {
         }
         let statsRequired = try requiredFields("Stats", schemas: schemas)
         try require(statsRequired.contains("state"), "Stats must require state")
+        let logs = try flattenedProperties("LogsResponse", schemas: schemas)
+        for field in ["content", "nextOffset", "size", "missing", "staleOffset", "path"] {
+            try require(logs[field] != nil, "LogsResponse is missing \(field)")
+        }
+        let logsRequired = try requiredFields("LogsResponse", schemas: schemas)
+        try require(logsRequired == ["content", "nextOffset", "size"], "LogsResponse has the wrong required fields")
+        for (field, type) in [
+            ("content", "string"), ("nextOffset", "integer"), ("size", "integer"),
+            ("missing", "boolean"), ("staleOffset", "boolean"), ("path", "string")
+        ] {
+            try require(dictionary(logs[field])?["type"] as? String == type, "LogsResponse.\(field) must be \(type)")
+        }
         let startRequest = try flattenedProperties("StartRequest", schemas: schemas)
         for field in ["runner", "modelId", "quant", "contextSize", "parallel", "servedModelName", "serveArgs", "engineApiKey"] {
             try require(startRequest[field] != nil, "StartRequest is missing \(field)")

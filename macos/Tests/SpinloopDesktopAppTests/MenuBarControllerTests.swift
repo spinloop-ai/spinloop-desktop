@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import SpinloopDesktopApp
@@ -41,12 +42,17 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     private let lock = NSLock()
     private var stopped: [StopRequest] = []
     private var aliasStarts: [String] = []
+    private var logRequestsValue: [String] = []
     private var listCountValue = 0
     var instances: [EngineInstance] = []
     var listError: Error?
     var listDelayNanoseconds: UInt64 = 0
     var aliasStartError: Error?
     var aliasStartResponse = AliasStartResponse(instanceId: "new-instance", state: .running)
+    var logResponse = LogsResponse(content: "log-output", nextOffset: 9, size: 9)
+    var logError: Error?
+    var logDelayNanoseconds: UInt64 = 0
+    var logHandler: ((String) async throws -> LogsResponse)?
 
     var stopRequests: [StopRequest] {
         lock.lock()
@@ -58,6 +64,12 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return aliasStarts
+    }
+
+    var logRequests: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return logRequestsValue
     }
 
     var listCount: Int {
@@ -90,6 +102,18 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
 
     func metrics(instanceId: String) async throws -> EngineMetrics { EngineMetrics() }
 
+    func logs(instanceId: String) async throws -> LogsResponse {
+        recordLogRequest(instanceId)
+        if logDelayNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: logDelayNanoseconds)
+        }
+        if let logHandler {
+            return try await logHandler(instanceId)
+        }
+        if let logError { throw logError }
+        return logResponse
+    }
+
     func start(_ request: StartRequest) async throws -> StartResponse {
         StartResponse(instanceId: "new-instance", state: .running)
     }
@@ -101,6 +125,12 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     private func recordAliasStart(_ alias: String) {
         lock.lock()
         aliasStarts.append(alias)
+        lock.unlock()
+    }
+
+    private func recordLogRequest(_ instanceId: String) {
+        lock.lock()
+        logRequestsValue.append(instanceId)
         lock.unlock()
     }
 
@@ -126,14 +156,16 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
 struct MenuBarControllerTests {
     private func makeController(
         client: FakeDaemonClient = FakeDaemonClient(),
-        pollingIntervalNanoseconds: UInt64 = 5_000_000_000
+        pollingIntervalNanoseconds: UInt64 = 5_000_000_000,
+        logWindowController: LogWindowController? = nil
     ) -> (MenuBarController, FakeDaemonClient, UserDefaults) {
         let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
         let controller = MenuBarController(
             client: client,
             defaults: defaults,
             environment: [:],
-            pollingIntervalNanoseconds: pollingIntervalNanoseconds
+            pollingIntervalNanoseconds: pollingIntervalNanoseconds,
+            logWindowController: logWindowController
         )
         return (controller, client, defaults)
     }
@@ -218,6 +250,56 @@ struct MenuBarControllerTests {
         #expect(controller.errorMessage?.contains("HTTPS") == true)
         #expect(controller.errorMessage?.contains("daemon.example.com") != true)
         #expect(transport.requests.isEmpty)
+    }
+
+    @Test func testViewLogsControlsCoverEveryInstanceState() async {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "running", state: .running),
+            EngineInstance(instanceId: "stopped", state: .stopped),
+            EngineInstance(instanceId: "crashed", state: .crashed)
+        ]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        for id in ["running", "stopped", "crashed"] {
+            let item = controller.menu.items.first {
+                $0.title == "View Logs…" && ($0.representedObject as? String) == id
+            }
+            #expect(item?.isEnabled == true)
+        }
+    }
+
+    @Test func testMissingInstanceIDDoesNotEnableLogControl() async {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: nil, state: .crashed)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        #expect(!controller.menu.items.contains { $0.title == "View Logs…" })
+    }
+
+    @Test func testViewLogsMenuItemOpensWindow() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "engine-1", state: .crashed)]
+        client.logResponse = LogsResponse(content: "crash-output", nextOffset: 12, size: 12)
+        let logController = LogWindowController(client: client, openWindow: { _ in })
+        let (controller, _, _) = makeController(client: client, logWindowController: logController)
+        await controller.refresh().value
+        let item = try #require(controller.menu.items.first {
+            $0.title == "View Logs…" && ($0.representedObject as? String) == "engine-1"
+        })
+        let action = try #require(item.action)
+
+        NSApplication.shared.sendAction(action, to: item.target, from: item)
+        for _ in 0..<20 {
+            if logController.logText == "crash-output" { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(logController.currentInstanceID == "engine-1")
+        #expect(logController.logText == "crash-output")
+        #expect(client.logRequests == ["engine-1"])
     }
 
     @Test func testMissingInstanceIDDoesNotEnableStop() async {
