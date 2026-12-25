@@ -358,7 +358,7 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         return scheme == "http" || scheme == "https"
     }
 
-    private static func preflightDaemonURL(_ url: URL) throws {
+    static func preflightDaemonURL(_ url: URL) throws {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",

@@ -151,13 +151,52 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     }
 }
 
+@MainActor
+private final class FakeDaemonProcessController: DaemonProcessControlling, @unchecked Sendable {
+    var state: DaemonProcessController.State = .idle
+    var processIdentifier: Int32?
+    var isDaemonRunning: Bool { state == .running }
+    var startConnections: [ResolvedDaemonConnection] = []
+    var stopConfirmations: [Bool] = []
+    var shutdownCount = 0
+    var startError: Error?
+    var stopError: Error?
+
+    func start(
+        connection: ResolvedDaemonConnection,
+        environment: [String: String]
+    ) async throws {
+        startConnections.append(connection)
+        if let startError { throw startError }
+        state = .running
+        processIdentifier = 4242
+    }
+
+    func stop(confirmed: Bool) async throws {
+        stopConfirmations.append(confirmed)
+        guard confirmed else { throw DaemonProcessError.confirmationRequired }
+        if let stopError { throw stopError }
+        state = .idle
+        processIdentifier = nil
+    }
+
+    func shutdown() async throws {
+        shutdownCount += 1
+        state = .idle
+        processIdentifier = nil
+    }
+}
+
 @Suite(.serialized)
 @MainActor
 struct MenuBarControllerTests {
     private func makeController(
         client: FakeDaemonClient = FakeDaemonClient(),
         pollingIntervalNanoseconds: UInt64 = 5_000_000_000,
-        logWindowController: LogWindowController? = nil
+        logWindowController: LogWindowController? = nil,
+        connection: ResolvedDaemonConnection? = nil,
+        daemonProcessController: (any DaemonProcessControlling)? = nil,
+        daemonTransport: (any HTTPTransport)? = nil
     ) -> (MenuBarController, FakeDaemonClient, UserDefaults) {
         let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
         let controller = MenuBarController(
@@ -165,9 +204,97 @@ struct MenuBarControllerTests {
             defaults: defaults,
             environment: [:],
             pollingIntervalNanoseconds: pollingIntervalNanoseconds,
-            logWindowController: logWindowController
+            daemonTransport: daemonTransport,
+            logWindowController: logWindowController,
+            connection: connection,
+            daemonProcessController: daemonProcessController
         )
         return (controller, client, defaults)
+    }
+
+    @Test func testStartSpinloopActivatesUDSAndStopIsSeparate() async throws {
+        let socketPath = "/tmp/spinloop-test/daemon.sock"
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/spinloop-test",
+            cliPath: "/bin/echo",
+            socketPath: socketPath,
+            endpoint: .unix(socketPath: socketPath)
+        )
+        let lifecycle = FakeDaemonProcessController()
+        let transport = ControllerTransport()
+        let (controller, client, defaults) = makeController(
+            connection: connection,
+            daemonProcessController: lifecycle,
+            daemonTransport: transport
+        )
+
+        await controller.startSpinloop().value
+
+        #expect(lifecycle.startConnections.count == 1)
+        #expect(controller.connection?.endpoint == .unix(socketPath: socketPath))
+        #expect(defaults.string(forKey: AppSettings.daemonURLKey) == "")
+        #expect(client.stopRequests.isEmpty)
+
+        await controller.stopSpinloop(confirmed: false).value
+        #expect(lifecycle.stopConfirmations == [false])
+        #expect(controller.errorMessage?.contains("Confirm") == true)
+        await controller.stopSpinloop(confirmed: true).value
+        #expect(lifecycle.stopConfirmations == [false, true])
+        #expect(lifecycle.state == .idle)
+        #expect(client.stopRequests.isEmpty)
+    }
+
+    @Test func testDaemonLifecycleMenuState() async throws {
+        let socketPath = "/tmp/spinloop-test/daemon.sock"
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/spinloop-test",
+            cliPath: "/bin/echo",
+            socketPath: socketPath,
+            endpoint: .unix(socketPath: socketPath)
+        )
+        let lifecycle = FakeDaemonProcessController()
+        let (controller, _, _) = makeController(
+            connection: connection,
+            daemonProcessController: lifecycle
+        )
+        await controller.refresh().value
+        let start = try #require(controller.menu.items.first { $0.title == "Start Spinloop" })
+        let stop = try #require(controller.menu.items.first { $0.title == "Stop Spinloop" })
+        #expect(start.isEnabled)
+        #expect(!stop.isEnabled)
+
+        lifecycle.state = .running
+        await controller.refresh().value
+        let runningStart = try #require(controller.menu.items.first { $0.title == "Start Spinloop" })
+        let runningStop = try #require(controller.menu.items.first { $0.title == "Stop Spinloop" })
+        #expect(!runningStart.isEnabled)
+        #expect(runningStop.isEnabled)
+        #expect(controller.menu.items.contains { $0.title == "Daemon: running" })
+    }
+
+    @Test func testSettingsWindowAppliesConnectionAndReplacesConfigPanel() async throws {
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: defaults,
+            environment: ["SPINLOOP_CONFIG_DIR": "/tmp/config"],
+            daemonTransport: transport,
+            settingsWindowOpener: { _ in }
+        )
+        controller.reloadAliases()
+        #expect(controller.menu.items.contains { $0.title == "Settings…" })
+        #expect(!controller.menu.items.contains { $0.title == "Choose Config Directory…" })
+        let settings = try #require(controller.settingsWindowController)
+        settings.show()
+        settings.cliPathField?.stringValue = "/bin/echo"
+        settings.configurationDirectoryField?.stringValue = "/tmp/config"
+        settings.socketPathField?.stringValue = "/tmp/custom-daemon.sock"
+        settings.daemonURLField?.stringValue = ""
+
+        #expect(settings.save())
+        #expect(controller.connection?.socketPath == "/tmp/custom-daemon.sock")
+        #expect(controller.connection?.endpoint == .unix(socketPath: "/tmp/custom-daemon.sock"))
+        #expect(defaults.string(forKey: AppSettings.socketPathKey) == "/tmp/custom-daemon.sock")
     }
 
     @Test func testStopAllWithoutConfirmationSendsNothing() async {
@@ -252,6 +379,26 @@ struct MenuBarControllerTests {
         #expect(transport.requests.isEmpty)
     }
 
+    @Test func testInvalidConnectionBlocksAllDaemonActions() async {
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        defaults.set("http://daemon.example.com:4242", forKey: AppSettings.daemonURLKey)
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: defaults,
+            environment: [:],
+            daemonTransport: transport
+        )
+
+        await controller.refresh().value
+        await controller.stopAll(confirmed: true).value
+        await controller.stopInstance("one").value
+        await controller.startAlias(Alias(name: "registered", reference: "/tmp/Spinloop")).value
+        await controller.showLogs("one").value
+
+        #expect(transport.requests.isEmpty)
+        #expect(controller.errorMessage?.contains("HTTPS") == true)
+    }
+
     @Test func testViewLogsControlsCoverEveryInstanceState() async {
         let client = FakeDaemonClient()
         client.instances = [
@@ -307,7 +454,7 @@ struct MenuBarControllerTests {
         client.instances = [EngineInstance(instanceId: nil, state: .running)]
         let (controller, _, _) = makeController(client: client)
         await controller.refresh().value
-        #expect(!controller.menu.items.contains { $0.title.hasPrefix("Stop ") && $0.title != "Stop All Engines…" })
+        #expect(!controller.menu.items.contains { $0.title.hasPrefix("Stop ") && $0.title != "Stop All Engines…" && $0.title != "Stop Spinloop" })
         #expect(controller.menu.items.contains { $0.title.hasPrefix("Unavailable") })
     }
 

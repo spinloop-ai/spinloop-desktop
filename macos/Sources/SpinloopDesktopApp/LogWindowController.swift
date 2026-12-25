@@ -12,7 +12,7 @@ public final class LogWindowController: NSObject {
     public private(set) var missingLog = false
     public private(set) var errorMessage: String?
 
-    private let client: any DaemonClient
+    private var client: any DaemonClient
     private let openWindow: ((NSWindow) -> Void)?
     private var textView: NSTextView?
     private var loadTask: Task<Void, Never>?
@@ -29,6 +29,10 @@ public final class LogWindowController: NSObject {
 
     deinit {
         loadTask?.cancel()
+    }
+
+    public func updateClient(_ newClient: any DaemonClient) {
+        client = newClient
     }
 
     /// Selects an instance and opens its current bounded log tail. The returned
