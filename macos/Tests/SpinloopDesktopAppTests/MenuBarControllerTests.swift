@@ -1,0 +1,568 @@
+import AppKit
+import Foundation
+import Testing
+@testable import SpinloopDesktopApp
+@testable import SpinloopDesktopCore
+
+private final class ControllerTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [URLRequest] = []
+
+    var requests: [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    private func record(_ request: URLRequest) {
+        lock.lock()
+        recorded.append(request)
+        lock.unlock()
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        record(request)
+        let body: String
+        switch request.url?.path {
+        case "/v1/aliases/registered/start", "/v1/start":
+            body = #"{"instanceId":"one","state":"running"}"#
+        case "/v1/engines":
+            body = #"{"instances":[{"instanceId":"one","state":"running"}]}"#
+        case "/v1/engines/one/metrics", "/v1/stop":
+            body = "{}"
+        default:
+            body = "{}"
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(body.utf8), response)
+    }
+}
+
+final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped: [StopRequest] = []
+    private var aliasStarts: [String] = []
+    private var logRequestsValue: [String] = []
+    private var listCountValue = 0
+    var instances: [EngineInstance] = []
+    var listError: Error?
+    var listDelayNanoseconds: UInt64 = 0
+    var aliasStartError: Error?
+    var aliasStartResponse = AliasStartResponse(instanceId: "new-instance", state: .running)
+    var logResponse = LogsResponse(content: "log-output", nextOffset: 9, size: 9)
+    var logError: Error?
+    var logDelayNanoseconds: UInt64 = 0
+    var logHandler: ((String) async throws -> LogsResponse)?
+
+    var stopRequests: [StopRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    var aliasStartNames: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return aliasStarts
+    }
+
+    var logRequests: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return logRequestsValue
+    }
+
+    var listCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return listCountValue
+    }
+
+    private func incrementListCount() {
+        lock.lock()
+        listCountValue += 1
+        lock.unlock()
+    }
+
+    func listInstances() async throws -> [EngineInstance] {
+        incrementListCount()
+        if listDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: listDelayNanoseconds)
+        }
+        if let listError { throw listError }
+        return instances
+    }
+
+    func status(instanceId: String) async throws -> EngineInstance {
+        guard let instance = instances.first(where: { $0.instanceId == Optional(instanceId) }) else {
+            throw DaemonClientError.invalidInstanceID
+        }
+        return instance
+    }
+
+    func metrics(instanceId: String) async throws -> EngineMetrics { EngineMetrics() }
+
+    func logs(instanceId: String) async throws -> LogsResponse {
+        recordLogRequest(instanceId)
+        if logDelayNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: logDelayNanoseconds)
+        }
+        if let logHandler {
+            return try await logHandler(instanceId)
+        }
+        if let logError { throw logError }
+        return logResponse
+    }
+
+    func start(_ request: StartRequest) async throws -> StartResponse {
+        StartResponse(instanceId: "new-instance", state: .running)
+    }
+
+    func aliasMetadata(alias: String) async throws -> AliasMetadataResponse {
+        throw DaemonClientError.invalidResponse("alias metadata is not used by this controller fake")
+    }
+
+    private func recordAliasStart(_ alias: String) {
+        lock.lock()
+        aliasStarts.append(alias)
+        lock.unlock()
+    }
+
+    private func recordLogRequest(_ instanceId: String) {
+        lock.lock()
+        logRequestsValue.append(instanceId)
+        lock.unlock()
+    }
+
+    func startAlias(alias: String) async throws -> AliasStartResponse {
+        recordAliasStart(alias)
+        if let aliasStartError { throw aliasStartError }
+        return aliasStartResponse
+    }
+
+    private func recordStop(_ request: StopRequest) {
+        lock.lock()
+        stopped.append(request)
+        lock.unlock()
+    }
+
+    func stop(_ request: StopRequest) async throws {
+        recordStop(request)
+    }
+}
+
+@MainActor
+private final class FakeDaemonProcessController: DaemonProcessControlling, @unchecked Sendable {
+    var state: DaemonProcessController.State = .idle
+    var processIdentifier: Int32?
+    var isDaemonRunning: Bool { state == .running }
+    var startConnections: [ResolvedDaemonConnection] = []
+    var stopConfirmations: [Bool] = []
+    var shutdownCount = 0
+    var startError: Error?
+    var stopError: Error?
+
+    func start(
+        connection: ResolvedDaemonConnection,
+        environment: [String: String]
+    ) async throws {
+        startConnections.append(connection)
+        if let startError { throw startError }
+        state = .running
+        processIdentifier = 4242
+    }
+
+    func stop(confirmed: Bool) async throws {
+        stopConfirmations.append(confirmed)
+        guard confirmed else { throw DaemonProcessError.confirmationRequired }
+        if let stopError { throw stopError }
+        state = .idle
+        processIdentifier = nil
+    }
+
+    func shutdown() async throws {
+        shutdownCount += 1
+        state = .idle
+        processIdentifier = nil
+    }
+}
+
+@Suite(.serialized)
+@MainActor
+struct MenuBarControllerTests {
+    private func makeController(
+        client: FakeDaemonClient = FakeDaemonClient(),
+        pollingIntervalNanoseconds: UInt64 = 5_000_000_000,
+        logWindowController: LogWindowController? = nil,
+        connection: ResolvedDaemonConnection? = nil,
+        daemonProcessController: (any DaemonProcessControlling)? = nil,
+        daemonTransport: (any HTTPTransport)? = nil
+    ) -> (MenuBarController, FakeDaemonClient, UserDefaults) {
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        let controller = MenuBarController(
+            client: client,
+            defaults: defaults,
+            environment: [:],
+            pollingIntervalNanoseconds: pollingIntervalNanoseconds,
+            daemonTransport: daemonTransport,
+            logWindowController: logWindowController,
+            connection: connection,
+            daemonProcessController: daemonProcessController
+        )
+        return (controller, client, defaults)
+    }
+
+    @Test func testStartSpinloopActivatesUDSAndStopIsSeparate() async throws {
+        let socketPath = "/tmp/spinloop-test/daemon.sock"
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/spinloop-test",
+            cliPath: "/bin/echo",
+            socketPath: socketPath,
+            endpoint: .unix(socketPath: socketPath)
+        )
+        let lifecycle = FakeDaemonProcessController()
+        let transport = ControllerTransport()
+        let (controller, client, defaults) = makeController(
+            connection: connection,
+            daemonProcessController: lifecycle,
+            daemonTransport: transport
+        )
+
+        await controller.startSpinloop().value
+
+        #expect(lifecycle.startConnections.count == 1)
+        #expect(controller.connection?.endpoint == .unix(socketPath: socketPath))
+        #expect(defaults.string(forKey: AppSettings.daemonURLKey) == "")
+        #expect(client.stopRequests.isEmpty)
+
+        await controller.stopSpinloop(confirmed: false).value
+        #expect(lifecycle.stopConfirmations == [false])
+        #expect(controller.errorMessage?.contains("Confirm") == true)
+        await controller.stopSpinloop(confirmed: true).value
+        #expect(lifecycle.stopConfirmations == [false, true])
+        #expect(lifecycle.state == .idle)
+        #expect(client.stopRequests.isEmpty)
+    }
+
+    @Test func testDaemonLifecycleMenuState() async throws {
+        let socketPath = "/tmp/spinloop-test/daemon.sock"
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/spinloop-test",
+            cliPath: "/bin/echo",
+            socketPath: socketPath,
+            endpoint: .unix(socketPath: socketPath)
+        )
+        let lifecycle = FakeDaemonProcessController()
+        let (controller, _, _) = makeController(
+            connection: connection,
+            daemonProcessController: lifecycle
+        )
+        await controller.refresh().value
+        let start = try #require(controller.menu.items.first { $0.title == "Start Spinloop" })
+        let stop = try #require(controller.menu.items.first { $0.title == "Stop Spinloop" })
+        #expect(start.isEnabled)
+        #expect(!stop.isEnabled)
+
+        lifecycle.state = .running
+        await controller.refresh().value
+        let runningStart = try #require(controller.menu.items.first { $0.title == "Start Spinloop" })
+        let runningStop = try #require(controller.menu.items.first { $0.title == "Stop Spinloop" })
+        #expect(!runningStart.isEnabled)
+        #expect(runningStop.isEnabled)
+        #expect(controller.menu.items.contains { $0.title == "Daemon: running" })
+    }
+
+    @Test func testSettingsWindowAppliesConnectionAndReplacesConfigPanel() async throws {
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: defaults,
+            environment: ["SPINLOOP_CONFIG_DIR": "/tmp/config"],
+            daemonTransport: transport,
+            settingsWindowOpener: { _ in }
+        )
+        controller.reloadAliases()
+        #expect(controller.menu.items.contains { $0.title == "Settings…" })
+        #expect(!controller.menu.items.contains { $0.title == "Choose Config Directory…" })
+        let settings = try #require(controller.settingsWindowController)
+        settings.show()
+        settings.cliPathField?.stringValue = "/bin/echo"
+        settings.configurationDirectoryField?.stringValue = "/tmp/config"
+        settings.socketPathField?.stringValue = "/tmp/custom-daemon.sock"
+        settings.daemonURLField?.stringValue = ""
+
+        #expect(settings.save())
+        #expect(controller.connection?.socketPath == "/tmp/custom-daemon.sock")
+        #expect(controller.connection?.endpoint == .unix(socketPath: "/tmp/custom-daemon.sock"))
+        #expect(defaults.string(forKey: AppSettings.socketPathKey) == "/tmp/custom-daemon.sock")
+    }
+
+    @Test func testStopAllWithoutConfirmationSendsNothing() async {
+        let (controller, client, _) = makeController()
+        await controller.stopAll(confirmed: false).value
+        #expect(client.stopRequests.isEmpty)
+        #expect(controller.errorMessage?.contains("confirmation") == true)
+    }
+
+    @Test func testConfirmedStopAllAndInstanceStopAreExplicit() async throws {
+        let (controller, client, _) = makeController()
+        await controller.stopAll(confirmed: true).value
+        await controller.stopInstance("instance-1").value
+        await controller.stopInstance(" ").value
+        #expect(client.stopRequests.count == 2)
+        #expect(client.stopRequests[0].all == true)
+        #expect(client.stopRequests[1].instanceId == "instance-1")
+    }
+
+    @Test func testPollingRefreshesPeriodically() async {
+        let client = FakeDaemonClient()
+        let (controller, _, _) = makeController(client: client, pollingIntervalNanoseconds: 1_000_000)
+        controller.start()
+        defer { controller.stopPolling() }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        controller.stopPolling()
+        #expect(client.listCount >= 2)
+    }
+
+    @Test func testNewerRefreshCancelsSupersededSnapshot() async {
+        let client = FakeDaemonClient()
+        client.listDelayNanoseconds = 200_000_000
+        client.instances = [EngineInstance(instanceId: "old", state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        let first = controller.refresh()
+        client.instances = [EngineInstance(instanceId: "new", state: .running)]
+        let second = controller.refresh()
+        await first.value
+        await second.value
+        #expect(controller.instances.compactMap(\.instanceId) == ["new"])
+    }
+
+    @Test func testRefreshMarksPreviousInstancesStaleOnFailure() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        #expect(!controller.stale)
+        #expect(controller.menu.items.contains { $0.title == "Identity: Unavailable" })
+        client.listError = DaemonClientError.httpStatus(500, "unavailable")
+        await controller.refresh().value
+        #expect(controller.stale)
+        #expect(controller.instances.count == 1)
+        #expect(controller.menu.items.contains { $0.title == "Stale data — last refresh failed" })
+    }
+
+    @Test func testDaemonErrorDetailsDoNotReachLocalizedMenuError() async {
+        let client = FakeDaemonClient()
+        let secret = "daemon-echoed-layered-secret"
+        client.listError = DaemonClientError.httpStatus(500, secret)
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        #expect(controller.errorMessage?.contains(secret) != true)
+        #expect(!controller.menu.items.contains { $0.title.contains(secret) })
+        #expect(controller.errorMessage?.contains("HTTP 500") == true)
+    }
+
+    @Test func testRemoteHTTPURLProducesActionableMenuWarning() async {
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        defaults.set("http://daemon.example.com:4242", forKey: AppSettings.daemonURLKey)
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: defaults,
+            environment: [:],
+            daemonTransport: transport
+        )
+
+        await controller.refresh().value
+
+        #expect(controller.errorMessage?.contains("HTTPS") == true)
+        #expect(controller.errorMessage?.contains("daemon.example.com") != true)
+        #expect(transport.requests.isEmpty)
+    }
+
+    @Test func testInvalidConnectionBlocksAllDaemonActions() async {
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        defaults.set("http://daemon.example.com:4242", forKey: AppSettings.daemonURLKey)
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: defaults,
+            environment: [:],
+            daemonTransport: transport
+        )
+
+        await controller.refresh().value
+        await controller.stopAll(confirmed: true).value
+        await controller.stopInstance("one").value
+        await controller.startAlias(Alias(name: "registered", reference: "/tmp/Spinloop")).value
+        await controller.showLogs("one").value
+
+        #expect(transport.requests.isEmpty)
+        #expect(controller.errorMessage?.contains("HTTPS") == true)
+    }
+
+    @Test func testViewLogsControlsCoverEveryInstanceState() async {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "running", state: .running),
+            EngineInstance(instanceId: "stopped", state: .stopped),
+            EngineInstance(instanceId: "crashed", state: .crashed)
+        ]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        for id in ["running", "stopped", "crashed"] {
+            let item = controller.menu.items.first {
+                $0.title == "View Logs…" && ($0.representedObject as? String) == id
+            }
+            #expect(item?.isEnabled == true)
+        }
+    }
+
+    @Test func testMissingInstanceIDDoesNotEnableLogControl() async {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: nil, state: .crashed)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        #expect(!controller.menu.items.contains { $0.title == "View Logs…" })
+    }
+
+    @Test func testViewLogsMenuItemOpensWindow() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "engine-1", state: .crashed)]
+        client.logResponse = LogsResponse(content: "crash-output", nextOffset: 12, size: 12)
+        let logController = LogWindowController(client: client, openWindow: { _ in })
+        let (controller, _, _) = makeController(client: client, logWindowController: logController)
+        await controller.refresh().value
+        let item = try #require(controller.menu.items.first {
+            $0.title == "View Logs…" && ($0.representedObject as? String) == "engine-1"
+        })
+        let action = try #require(item.action)
+
+        NSApplication.shared.sendAction(action, to: item.target, from: item)
+        for _ in 0..<20 {
+            if logController.logText == "crash-output" { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(logController.currentInstanceID == "engine-1")
+        #expect(logController.logText == "crash-output")
+        #expect(client.logRequests == ["engine-1"])
+    }
+
+    @Test func testMissingInstanceIDDoesNotEnableStop() async {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: nil, state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        #expect(!controller.menu.items.contains { $0.title.hasPrefix("Stop ") && $0.title != "Stop All Engines…" && $0.title != "Stop Spinloop" })
+        #expect(controller.menu.items.contains { $0.title.hasPrefix("Unavailable") })
+    }
+
+    @Test func testRegisteredAliasesBecomeMenuControlsWithoutCLIPicker() throws {
+        let (controller, _, defaults) = makeController()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(#"{"aliases":{"zeta":"/tmp/Z","alpha":"/tmp/A"}}"#.utf8).write(to: directory.appendingPathComponent("config.json"))
+        defaults.set(directory.path, forKey: AppSettings.configDirectoryKey)
+        controller.reloadAliases()
+        #expect(controller.aliases.map(\.name) == ["alpha", "zeta"])
+        #expect(controller.menu.items.contains { $0.title == "Start alpha" })
+        #expect(controller.menu.items.contains { $0.title == "Start zeta" })
+        #expect(!controller.menu.items.contains { $0.title == "Choose Spinloop CLI…" })
+    }
+
+    @Test func testEmptyAliasStateIsRendered() {
+        let (controller, _, defaults) = makeController()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defaults.set(directory.path, forKey: AppSettings.configDirectoryKey)
+        controller.reloadAliases()
+        #expect(controller.aliases.isEmpty)
+        #expect(controller.menu.items.contains { $0.title == "No registered aliases" })
+    }
+
+    @Test func testAliasStartUsesOnlyAliasNameAndSurfacesSanitisedFailure() async throws {
+        let (controller, client, defaults) = makeController()
+        defaults.set("/tmp", forKey: AppSettings.configDirectoryKey)
+        let alias = Alias(name: "registered", reference: "/tmp/private/Spinloop?token=source-secret")
+        await controller.startAlias(alias).value
+        #expect(client.aliasStartNames == ["registered"])
+        #expect(controller.lastStartedInstanceID == "new-instance")
+        #expect(controller.menu.items.contains { $0.title == "Started instance: new-instance" })
+
+        client.aliasStartError = DaemonClientError.httpStatus(500, "start failed with source-secret")
+        await controller.startAlias(alias).value
+        #expect(controller.lastStartedInstanceID == nil)
+        #expect(controller.errorMessage?.contains("HTTP 500") == true)
+        #expect(controller.errorMessage?.contains("start failed") != true)
+        #expect(controller.errorMessage?.contains("source-secret") != true)
+    }
+
+    @Test func testMissingAliasStartInstanceIDDoesNotReportSuccess() async {
+        let client = FakeDaemonClient()
+        client.aliasStartResponse = AliasStartResponse(instanceId: nil, state: .running)
+        let (controller, _, _) = makeController(client: client)
+
+        await controller.startAlias(Alias(name: "registered", reference: "/tmp/Spinloop")).value
+
+        #expect(controller.lastStartedInstanceID == nil)
+        #expect(controller.errorMessage?.contains("instance ID") == true)
+        #expect(client.listCount == 0, "a missing identity must not trigger a successful-start refresh")
+    }
+
+    @Test func testRemotePlainHTTPAliasStartIsRejectedBeforeTransport() async {
+        let transport = ControllerTransport()
+        let client = URLSessionDaemonClient(
+            baseURL: URL(string: "http://daemon.example.com:4242")!,
+            token: "remote-secret",
+            transport: transport
+        )
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        let controller = MenuBarController(client: client, defaults: defaults, environment: [:])
+
+        await controller.startAlias(Alias(name: "registered", reference: "/tmp/Spinloop")).value
+
+        #expect(transport.requests.isEmpty)
+        #expect(controller.lastStartedInstanceID == nil)
+        #expect(controller.errorMessage?.contains("daemon.example.com") != true)
+        #expect(controller.errorMessage?.contains("remote-secret") != true)
+    }
+
+    @Test func testProcessTokenAndClientAreSharedByAliasStartListMetricsAndStop() async throws {
+        let transport = ControllerTransport()
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        let controller = MenuBarController(
+            defaults: defaults,
+            environment: ["SPINLOOP_API_TOKEN": "controller-process-secret"],
+            daemonTransport: transport
+        )
+        let alias = Alias(name: "registered", reference: "/tmp/private/Spinloop?token=source-secret")
+
+        await controller.startAlias(alias).value
+        await controller.refresh().value
+        await controller.stopInstance("one").value
+
+        let paths = transport.requests.map { $0.url?.path }
+        #expect(paths.contains("/v1/aliases/registered/start"))
+        #expect(paths.contains("/v1/engines"))
+        #expect(paths.contains("/v1/engines/one/metrics"))
+        #expect(paths.contains("/v1/stop"))
+        #expect(!paths.contains("/v1/start"))
+        for request in transport.requests {
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer controller-process-secret")
+            #expect(request.url?.absoluteString.contains("controller-process-secret") != true)
+            if let body = request.httpBody {
+                let text = String(decoding: body, as: UTF8.self)
+                #expect(!text.contains("controller-process-secret"))
+                #expect(!text.contains("source-secret"))
+                #expect(!text.contains("engineApiKey"))
+            }
+        }
+        let aliasRequest = try #require(
+            transport.requests.first { $0.url?.path == "/v1/aliases/registered/start" }
+        )
+        let aliasBody = String(data: aliasRequest.httpBody ?? Data(), encoding: .utf8) ?? ""
+        #expect(aliasBody.isEmpty || aliasBody == "{}")
+        #expect(controller.errorMessage == nil)
+    }
+}

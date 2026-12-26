@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install pinned OpenSpec
+        run: npm ci
+      - name: Validate specs
+        run: npx openspec validate --all --strict
+      - name: Build and test
+        working-directory: macos
+        run: |
+          swift build -c release
+          swift test
+          ./Scripts/package-app.sh release
+          plutil -extract LSUIElement raw .build/release/SpinloopDesktop.app/Contents/Info.plist | grep -qx 'true'
+
+  release:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Build and archive app bundle
+        working-directory: macos
+        run: |
+          swift build -c release
+          ./Scripts/package-app.sh release
+          plutil -extract LSUIElement raw .build/release/SpinloopDesktop.app/Contents/Info.plist | grep -qx 'true'
+          python3 Scripts/archive-app.py .build/release/SpinloopDesktop.app .build/release/SpinloopDesktop.app.zip
+      - name: Extract changelog entry
+        run: |
+          awk -v version="${GITHUB_REF_NAME#v}" '
+            index($0, "## [" version "]") == 1 { in_release=1; next }
+            in_release && /^## \[/ { exit }
+            in_release { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            # The first tag has no previous release or changelog section. Use
+            # the tag itself rather than inventing a release history.
+            printf 'Release %s\n' "${GITHUB_REF_NAME}" > release-notes.md
+          fi
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md macos/.build/release/SpinloopDesktop.app.zip

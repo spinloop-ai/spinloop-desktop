@@ -1,2 +1,32 @@
-# spinloop-desktop
-Desktop companions for Spinloop
+# Spinloop Desktop
+
+Desktop companions for Spinloop, starting with a native macOS menu-bar app for local inference engine instances.
+
+## macOS menu-bar app
+
+The SwiftPM app under [`macos/`](macos/) provides engine instance status and metrics, daemon-local alias controls, explicit config discovery for GUI and launchd processes, and safe start/stop controls. It uses the multi-engine daemon contract vendored at [`macos/Contracts/openapi.yaml`](macos/Contracts/openapi.yaml); alias resolution and engine credentials remain on the daemon.
+
+```sh
+cd macos
+swift build
+swift test
+./Scripts/package-app.sh
+open .build/release/SpinloopDesktop.app
+```
+
+The app bundle is menu-bar-only (`LSUIElement=true`) and uses a Spinloop template icon. See the [macOS app guide](macos/README.md) for installation, launchd configuration, status/metrics behaviour, and stop confirmation details.
+
+## OpenSpec development
+
+OpenSpec tooling requires Node.js 22.20 or later.
+
+```sh
+npm ci
+npx openspec validate --all --strict
+```
+
+OpenSpec specifications and proposed changes live in `openspec/`. Release configuration is in `since.yaml`, and release history is in `CHANGELOG.md`.
+
+## License
+
+Apache-2.0. See `LICENSE`.

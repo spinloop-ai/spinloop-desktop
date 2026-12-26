@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  openspec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install pinned OpenSpec
+        run: npm ci
+      - name: Validate specs
+        run: npx openspec validate --all --strict
+
+  swift:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify vendored daemon contract
+        run: swift test --filter ContractTests
+      - name: Build and test
+        run: |
+          swift build
+          swift test
+      - name: Package and inspect app bundle
+        run: |
+          ./Scripts/package-app.sh release
+          plutil -extract LSUIElement raw .build/release/SpinloopDesktop.app/Contents/Info.plist | grep -qx 'true'
+          python3 Scripts/archive-app.py .build/release/SpinloopDesktop.app .build/release/SpinloopDesktop.app.zip
+          python3 Scripts/archive-app.py .build/release/SpinloopDesktop.app .build/release/SpinloopDesktop-second.app.zip
+          cmp .build/release/SpinloopDesktop.app.zip .build/release/SpinloopDesktop-second.app.zip
+          unzip -l .build/release/SpinloopDesktop.app.zip | grep -q 'SpinloopDesktop.app/Contents/MacOS/SpinloopDesktop'
