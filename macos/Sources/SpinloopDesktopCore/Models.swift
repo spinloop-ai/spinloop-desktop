@@ -95,6 +95,54 @@ public struct EngineListResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// The daemon's read-only liveness and compatibility response.
+public struct PingResponse: Codable, Equatable, Sendable {
+    public var status: String
+    public var version: String
+
+    public init(status: String, version: String) {
+        self.status = status
+        self.version = version
+    }
+}
+
+/// One allow-listed entry returned by the daemon's alias-list route.
+public struct AliasListEntry: Codable, Equatable, Sendable {
+    public var alias: String
+    public var status: String
+    public var sourceKind: String?
+    public var provider: String?
+    public var model: String?
+    public var servedName: String?
+    public var contextSize: Int?
+
+    public init(
+        alias: String,
+        status: String,
+        sourceKind: String? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        servedName: String? = nil,
+        contextSize: Int? = nil
+    ) {
+        self.alias = alias
+        self.status = status
+        self.sourceKind = sourceKind
+        self.provider = provider
+        self.model = model
+        self.servedName = servedName
+        self.contextSize = contextSize
+    }
+}
+
+public struct AliasListResponse: Codable, Equatable, Sendable {
+    public var aliases: [AliasListEntry]
+
+    public init(aliases: [AliasListEntry]) {
+        self.aliases = aliases
+    }
+}
+
 /// The non-secret, allow-listed metadata returned for a daemon-local alias.
 /// Source references, raw configuration, environment values, serve arguments,
 /// and credentials are deliberately not represented here.

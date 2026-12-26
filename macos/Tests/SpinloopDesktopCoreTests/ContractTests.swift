@@ -97,6 +97,8 @@ struct ContractTests {
         }
 
         let routes = [
+            ("/v1/ping", "get", "#/components/schemas/PingResponse"),
+            ("/v1/aliases", "get", "#/components/schemas/AliasListResponse"),
             ("/v1/aliases/{alias}", "get", "#/components/schemas/AliasMetadataResponse"),
             ("/v1/aliases/{alias}/start", "post", "#/components/schemas/AliasStartResponse"),
             ("/v1/engines", "get", "#/components/schemas/EngineListResponse"),
@@ -179,6 +181,27 @@ struct ContractTests {
             "the contract must document remote HTTPS, bearer authentication, and TLS termination"
         )
 
+        guard let pingSchema = dictionary(schemas["PingResponse"]),
+              pingSchema["additionalProperties"] as? Bool == false else {
+            throw Drift(message: "PingResponse must be a closed allow-listed object")
+        }
+        let ping = try flattenedProperties("PingResponse", schemas: schemas)
+        try require(Set(ping.keys) == ["status", "version"], "PingResponse has the wrong fields")
+        let pingRequired = try requiredFields("PingResponse", schemas: schemas)
+        try require(pingRequired == ["status", "version"], "PingResponse must require status and version")
+        for field in ["status", "version"] {
+            try require(dictionary(ping[field])?["type"] as? String == "string", "PingResponse.\(field) must be a string")
+        }
+
+        guard let aliasListSchema = dictionary(schemas["AliasListResponse"]),
+              aliasListSchema["additionalProperties"] as? Bool == false else {
+            throw Drift(message: "AliasListResponse must be a closed allow-listed object")
+        }
+        let aliasList = try flattenedProperties("AliasListResponse", schemas: schemas)
+        try require(aliasList["aliases"] != nil, "AliasListResponse is missing aliases")
+        let aliasListRequired = try requiredFields("AliasListResponse", schemas: schemas)
+        try require(aliasListRequired == ["aliases"], "AliasListResponse must require aliases")
+        try require(dictionary(aliasList["aliases"])?["type"] as? String == "array", "AliasListResponse.aliases must be an array")
         guard let metadataSchema = dictionary(schemas["AliasMetadataResponse"]),
               metadataSchema["additionalProperties"] as? Bool == false else {
             throw Drift(message: "AliasMetadataResponse must be a closed allow-listed object")
@@ -193,6 +216,18 @@ struct ContractTests {
             ("model", "string"), ("servedName", "string"), ("contextSize", "integer")
         ] {
             try require(dictionary(aliasMetadata[field])?["type"] as? String == type, "AliasMetadataResponse.\(field) must be \(type)")
+        }
+
+        let aliasEntry = try flattenedProperties("AliasListEntry", schemas: schemas)
+        let expectedAliasFields: Set<String> = ["alias", "status", "sourceKind", "provider", "model", "servedName", "contextSize"]
+        try require(Set(aliasEntry.keys) == expectedAliasFields, "AliasListEntry has the wrong allow-listed fields")
+        let aliasEntryRequired = try requiredFields("AliasListEntry", schemas: schemas)
+        try require(aliasEntryRequired == ["alias", "status"], "AliasListEntry must require alias and status")
+        for (field, type) in [
+            ("alias", "string"), ("status", "string"), ("sourceKind", "string"),
+            ("provider", "string"), ("model", "string"), ("servedName", "string"), ("contextSize", "integer")
+        ] {
+            try require(dictionary(aliasEntry[field])?["type"] as? String == type, "AliasListEntry.\(field) must be \(type)")
         }
 
         guard let startSchema = dictionary(schemas["AliasStartResponse"]),

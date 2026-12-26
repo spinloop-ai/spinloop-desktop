@@ -14,18 +14,21 @@ public final class SettingsWindowController: NSObject {
     private let environment: [String: String]
     private let apply: (DaemonConnectionSettings) throws -> Void
     private let openWindow: ((NSWindow) -> Void)?
+    private let cliDiscovery: ([String: String]) -> String?
     private var errorField: NSTextField?
 
     public init(
         defaults: UserDefaults,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         apply: @escaping (DaemonConnectionSettings) throws -> Void,
-        openWindow: ((NSWindow) -> Void)? = nil
+        openWindow: ((NSWindow) -> Void)? = nil,
+        cliDiscovery: (([String: String]) -> String?)? = nil
     ) {
         self.defaults = defaults
         self.environment = environment
         self.apply = apply
         self.openWindow = openWindow
+        self.cliDiscovery = cliDiscovery ?? { CLIDiscovery.discover(environment: $0) }
         super.init()
     }
 
@@ -55,13 +58,23 @@ public final class SettingsWindowController: NSObject {
             socketPath: socketPathField?.stringValue,
             daemonURL: daemonURLField?.stringValue
         )
+        let hasDaemonURLPreference = defaults.object(forKey: AppSettings.daemonURLKey) != nil
+        let effectiveDaemonURL = hasDaemonURLPreference || !Self.isBlank(settings.daemonURL)
+            ? settings.daemonURL
+            : environment["SPINLOOP_DAEMON_URL"]
+        let settingsToApply = DaemonConnectionSettings(
+            cliPath: Self.isBlank(settings.cliPath) ? nil : settings.cliPath,
+            configurationDirectory: Self.isBlank(settings.configurationDirectory) ? nil : settings.configurationDirectory,
+            socketPath: Self.isBlank(settings.socketPath) ? nil : settings.socketPath,
+            daemonURL: hasDaemonURLPreference && Self.isBlank(settings.daemonURL) ? "" : effectiveDaemonURL
+        )
         do {
-            _ = try DaemonConnectionResolver.resolve(settings: settings, environment: environment)
-            defaults.set(settings.cliPath ?? "", forKey: AppSettings.cliPathKey)
-            defaults.set(settings.configurationDirectory ?? "", forKey: AppSettings.configDirectoryKey)
-            defaults.set(settings.socketPath ?? "", forKey: AppSettings.socketPathKey)
-            defaults.set(settings.daemonURL ?? "", forKey: AppSettings.daemonURLKey)
-            try apply(settings)
+            _ = try DaemonConnectionResolver.resolve(settings: settingsToApply, environment: environment)
+            store(settings.cliPath, forKey: AppSettings.cliPathKey)
+            store(settings.configurationDirectory, forKey: AppSettings.configDirectoryKey)
+            store(settings.socketPath, forKey: AppSettings.socketPathKey)
+            store(settings.daemonURL, forKey: AppSettings.daemonURLKey)
+            try apply(settingsToApply)
             errorMessage = nil
             errorField?.stringValue = ""
             window?.close()
@@ -137,14 +150,73 @@ public final class SettingsWindowController: NSObject {
     }
 
     private func populateFields() {
-        cliPathField?.stringValue = defaults.string(forKey: AppSettings.cliPathKey) ?? ""
-        configurationDirectoryField?.stringValue = defaults.string(forKey: AppSettings.configDirectoryKey) ?? ""
-        socketPathField?.stringValue = defaults.string(forKey: AppSettings.socketPathKey) ?? ""
-        if defaults.object(forKey: AppSettings.daemonURLKey) != nil {
-            daemonURLField?.stringValue = defaults.string(forKey: AppSettings.daemonURLKey) ?? ""
+        let cliPath = defaults.string(forKey: AppSettings.cliPathKey)
+        let configurationDirectory = defaults.string(forKey: AppSettings.configDirectoryKey)
+        let socketPath = defaults.string(forKey: AppSettings.socketPathKey)
+        let hasDaemonURLPreference = defaults.object(forKey: AppSettings.daemonURLKey) != nil
+        let storedDaemonURL = hasDaemonURLPreference ? defaults.string(forKey: AppSettings.daemonURLKey) : nil
+        let environmentDaemonURL = environment["SPINLOOP_DAEMON_URL"]
+        let effectiveDaemonURL = hasDaemonURLPreference ? storedDaemonURL : environmentDaemonURL
+        let resolved = try? DaemonConnectionResolver.resolve(
+            settings: DaemonConnectionSettings(
+                cliPath: cliPath,
+                configurationDirectory: configurationDirectory,
+                socketPath: socketPath,
+                daemonURL: effectiveDaemonURL
+            ),
+            environment: environment
+        )
+
+        setField(
+            cliPathField,
+            value: cliPath,
+            placeholder: Self.isBlank(cliPath) ? cliDiscovery(environment) ?? "" : ""
+        )
+        setField(
+            configurationDirectoryField,
+            value: configurationDirectory,
+            placeholder: Self.isBlank(configurationDirectory) ? resolved?.configurationDirectory ?? "" : ""
+        )
+        setField(
+            socketPathField,
+            value: socketPath,
+            placeholder: Self.isBlank(socketPath) ? resolved?.socketPath ?? "" : ""
+        )
+
+        let daemonPlaceholder: String
+        if !Self.isBlank(storedDaemonURL) {
+            daemonPlaceholder = ""
+        } else if hasDaemonURLPreference {
+            daemonPlaceholder = "UDS (default)"
+        } else if !Self.isBlank(environmentDaemonURL) {
+            daemonPlaceholder = environmentDaemonURL ?? ""
         } else {
-            daemonURLField?.stringValue = environment["SPINLOOP_DAEMON_URL"] ?? ""
+            daemonPlaceholder = "UDS (default)"
         }
+        setField(daemonURLField, value: storedDaemonURL, placeholder: daemonPlaceholder)
+    }
+
+    private func setField(_ field: NSTextField?, value: String?, placeholder: String) {
+        field?.stringValue = value ?? ""
+        field?.placeholderString = Self.isBlank(value) ? placeholder : ""
+    }
+
+    private func store(_ value: String?, forKey key: String) {
+        if !Self.isBlank(value) {
+            defaults.set(value ?? "", forKey: key)
+        } else if defaults.object(forKey: key) != nil {
+            // An explicitly cleared existing preference remains an explicit
+            // empty value (notably, an empty daemon URL selects UDS).
+            defaults.set("", forKey: key)
+        } else {
+            // Do not turn an untouched placeholder into a persisted override.
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    private static func isBlank(_ value: String?) -> Bool {
+        guard let value else { return true }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private static func sanitisedError(_ error: Error) -> String {
