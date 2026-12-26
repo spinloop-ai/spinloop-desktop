@@ -62,6 +62,9 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     var logError: Error?
     var logDelayNanoseconds: UInt64 = 0
     var logHandler: ((String) async throws -> LogsResponse)?
+    private var pingCountValue = 0
+    var pingDelayNanoseconds: UInt64 = 0
+    var pingHandler: (() async throws -> PingResponse)?
 
     var stopRequests: [StopRequest] {
         lock.lock()
@@ -87,15 +90,22 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
         return listCountValue
     }
 
+    var pingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pingCountValue
+    }
+
     private func incrementListCount() {
         lock.lock()
         listCountValue += 1
         lock.unlock()
     }
 
-    func ping() async throws -> PingResponse {
-        if let pingError { throw pingError }
-        return pingResponse
+    private func incrementPingCount() {
+        lock.lock()
+        pingCountValue += 1
+        lock.unlock()
     }
 
     func listAliases() async throws -> [Alias] {
@@ -134,6 +144,18 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
         }
         if let logError { throw logError }
         return logResponse
+    }
+
+    func ping() async throws -> PingResponse {
+        incrementPingCount()
+        if pingDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: pingDelayNanoseconds)
+        }
+        if let pingHandler {
+            return try await pingHandler()
+        }
+        if let pingError { throw pingError }
+        return pingResponse
     }
 
     func start(_ request: StartRequest) async throws -> StartResponse {
@@ -218,7 +240,8 @@ struct MenuBarControllerTests {
         logWindowController: LogWindowController? = nil,
         connection: ResolvedDaemonConnection? = nil,
         daemonProcessController: (any DaemonProcessControlling)? = nil,
-        daemonTransport: (any HTTPTransport)? = nil
+        daemonTransport: (any HTTPTransport)? = nil,
+        aboutWindowController: AboutWindowController? = nil
     ) -> (MenuBarController, FakeDaemonClient, UserDefaults) {
         let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
         let controller = MenuBarController(
@@ -229,7 +252,8 @@ struct MenuBarControllerTests {
             daemonTransport: daemonTransport,
             logWindowController: logWindowController,
             connection: connection,
-            daemonProcessController: daemonProcessController
+            daemonProcessController: daemonProcessController,
+            aboutWindowController: aboutWindowController
         )
         return (controller, client, defaults)
     }
@@ -317,6 +341,29 @@ struct MenuBarControllerTests {
         #expect(controller.connection?.socketPath == "/tmp/custom-daemon.sock")
         #expect(controller.connection?.endpoint == .unix(socketPath: "/tmp/custom-daemon.sock"))
         #expect(defaults.string(forKey: AppSettings.socketPathKey) == "/tmp/custom-daemon.sock")
+    }
+
+    @Test func testApplyConnectionUpdatesAboutClient() async throws {
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: defaults,
+            environment: [:],
+            daemonTransport: transport
+        )
+        let about = try #require(controller.aboutWindowController)
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/config",
+            cliPath: nil,
+            socketPath: "/tmp/daemon.sock",
+            endpoint: .http(baseURL: URL(string: "http://127.0.0.1:4242")!)
+        )
+
+        try controller.applyConnection(connection)
+        await about.show().value
+
+        #expect(about.daemonVersion == "1.68.0")
+        #expect(transport.requests.contains { $0.url?.path == "/v1/ping" })
     }
 
     @Test func testStopAllWithoutConfirmationSendsNothing() async {
@@ -435,6 +482,49 @@ struct MenuBarControllerTests {
 
         #expect(transport.requests.isEmpty)
         #expect(controller.errorMessage?.contains("HTTPS") == true)
+    }
+
+    @Test func testAboutMenuItemOpensWindow() async throws {
+        let client = FakeDaemonClient()
+        client.pingResponse = PingResponse(status: "ok", version: "2.0.0")
+        let about = AboutWindowController(
+            client: client,
+            versionProvider: { "dev" },
+            openWindow: { _ in },
+            openURL: { _ in }
+        )
+        let (controller, _, _) = makeController(client: client, aboutWindowController: about)
+        await controller.refresh().value
+        let item = try #require(controller.menu.items.first { $0.title == "About…" })
+        let action = try #require(item.action)
+        let pingCountBeforeAbout = client.pingCount
+
+        NSApplication.shared.sendAction(action, to: item.target, from: item)
+        for _ in 0..<20 {
+            if about.daemonVersion == "2.0.0" { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(about.window != nil)
+        #expect(about.desktopVersion == "dev")
+        #expect(about.daemonVersion == "2.0.0")
+        #expect(client.pingCount == pingCountBeforeAbout + 1)
+    }
+
+    @Test func testAboutDoesNotPingInvalidFallbackConnection() async {
+        let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
+        defaults.set("http://daemon.example.com:4242", forKey: AppSettings.daemonURLKey)
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: defaults,
+            environment: [:],
+            daemonTransport: transport
+        )
+
+        await controller.showAbout().value
+
+        #expect(transport.requests.isEmpty)
+        #expect(controller.aboutWindowController?.window == nil)
     }
 
     @Test func testViewLogsControlsCoverEveryInstanceState() async {

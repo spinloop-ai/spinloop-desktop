@@ -8,6 +8,7 @@ PACKAGE_DIR="$(
 cd "$PACKAGE_DIR"
 
 CONFIGURATION=${1:-release}
+VERSION=${2:-}
 BUILD_DIR=".build/$CONFIGURATION"
 APP_BUNDLE="$BUILD_DIR/SpinloopDesktop.app"
 CONTENTS="$APP_BUNDLE/Contents"
@@ -18,6 +19,15 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp "$BUILD_DIR/SpinloopDesktop" "$CONTENTS/MacOS/SpinloopDesktop"
 cp "$RESOURCES/Info.plist" "$CONTENTS/Info.plist"
+VERSION=${VERSION#v}
+if [[ -z "$VERSION" ]]; then
+  TAG=$(git -C "$PACKAGE_DIR" describe --tags --exact-match HEAD 2>/dev/null || true)
+  VERSION=${TAG#v}
+fi
+if [[ -z "$VERSION" ]]; then
+  VERSION="dev"
+fi
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$CONTENTS/Info.plist"
 cp "$RESOURCES/SpinloopIcon.icns" "$CONTENTS/Resources/SpinloopIcon.icns"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 

@@ -10,6 +10,7 @@ public final class MenuBarController: NSObject {
     public let pollingIntervalNanoseconds: UInt64
     public private(set) var logWindowController: LogWindowController?
     public private(set) var settingsWindowController: SettingsWindowController?
+    public private(set) var aboutWindowController: AboutWindowController?
     public private(set) var connection: ResolvedDaemonConnection?
     public private(set) var isDaemonConnected = false
     public private(set) var daemonVersion: String?
@@ -48,13 +49,15 @@ public final class MenuBarController: NSObject {
         connection: ResolvedDaemonConnection? = nil,
         daemonProcessController: (any DaemonProcessControlling)? = nil,
         settingsWindowController: SettingsWindowController? = nil,
-        settingsWindowOpener: ((NSWindow) -> Void)? = nil
+        settingsWindowOpener: ((NSWindow) -> Void)? = nil,
+        aboutWindowController: AboutWindowController? = nil
     ) {
         self.defaults = defaults
         self.environment = environment
         self.pollingIntervalNanoseconds = pollingIntervalNanoseconds
         self.logWindowController = logWindowController
         self.settingsWindowController = settingsWindowController
+        self.aboutWindowController = aboutWindowController
         self.daemonTransport = daemonTransport
         self.daemonProcessController = daemonProcessController ?? DaemonProcessController()
         let provider = ProcessDaemonTokenProvider(environment: environment)
@@ -130,6 +133,11 @@ public final class MenuBarController: NSObject {
                 openWindow: settingsWindowOpener
             )
         }
+        if self.aboutWindowController == nil {
+            self.aboutWindowController = AboutWindowController(client: resolvedClient)
+        } else {
+            self.aboutWindowController?.updateClient(resolvedClient)
+        }
         menu.title = "Spinloop"
     }
 
@@ -150,6 +158,7 @@ public final class MenuBarController: NSObject {
         instances = []
         metrics = [:]
         logWindowController?.updateClient(newClient)
+        aboutWindowController?.updateClient(newClient)
     }
 
     public func start() {
@@ -314,6 +323,16 @@ public final class MenuBarController: NSObject {
     }
 
     @discardableResult
+    public func showAbout() -> Task<Void, Never> {
+        if let configurationError = connectionConfigurationError {
+            daemonErrorMessage = configurationError
+            rebuildMenu()
+            return Task {}
+        }
+        return aboutWindowController?.show() ?? Task {}
+    }
+
+    @discardableResult
     public func startSpinloop() -> Task<Void, Never> {
         Task { @MainActor in
             guard let connection else {
@@ -474,6 +493,9 @@ public final class MenuBarController: NSObject {
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: "")
         settings.target = self
         menu.addItem(settings)
+        let about = NSMenuItem(title: "About…", action: #selector(showAboutItem), keyEquivalent: "")
+        about.target = self
+        menu.addItem(about)
         menu.addItem(NSMenuItem.separator())
         let quit = NSMenuItem(title: "Quit Spinloop Desktop", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
@@ -533,6 +555,10 @@ public final class MenuBarController: NSObject {
 
     @objc private func showSettings() {
         settingsWindowController?.show()
+    }
+
+    @objc private func showAboutItem() {
+        _ = showAbout()
     }
 
     @objc private func quit() {

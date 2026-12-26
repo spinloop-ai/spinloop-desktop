@@ -21,6 +21,7 @@ struct AppBundleTests {
         let plist = try #require(propertyList as? [String: Any])
         #expect(plist["LSUIElement"] as? Bool == true)
         #expect(plist["CFBundlePackageType"] as? String == "APPL")
+        #expect(plist["CFBundleShortVersionString"] as? String == "dev")
     }
 
     @Test func testIconIsTemplateAccessibleAndSized() {

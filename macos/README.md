@@ -15,6 +15,12 @@ open .build/release/SpinloopDesktop.app
 
 The packaging script creates a real `.app` bundle with `LSUIElement=true`, so the app appears in the menu bar rather than the Dock. `SpinloopIcon.icns` is a monochrome Spinloop mark; the running status item also sets `NSImage.isTemplate` so AppKit renders it correctly in light and dark appearances. Tagged releases attach `SpinloopDesktop.app.zip`, a reproducible archive made with `python3 Scripts/archive-app.py`.
 
+## About and versions
+
+**About…** opens a native window showing the desktop app's version and a link to [spinloop.ai](https://spinloop.ai). When the configured daemon is available, opening the window requests `GET /v1/ping` once and displays its reported `version`. If the daemon is unavailable or the response is invalid, the daemon version is **Unavailable** without hiding the desktop version or website link; there is no background polling.
+
+Packaged apps use the exact HEAD tag without its leading `v` as the user-visible bundle version. Untagged development builds use `dev`. For a deterministic package check, pass an explicit version as the second argument: `./Scripts/package-app.sh release 1.2.3`.
+
 ## Configuration and launchd
 
 The app offers aliases reported by the connected daemon through `GET /v1/aliases`; it does not read or parse the local machine's `config.json` alias registry. It does not read the alias's Spinloop source, `.env`, `ENV`, or presets, and it does not invoke a CLI to start an alias. The selected daemon resolves the name in its own machine-local registry; a remote daemon must have that alias registered there too. Entries reported as `missing` are shown as unavailable and cannot be started.

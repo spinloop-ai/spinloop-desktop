@@ -189,6 +189,8 @@ struct ContractTests {
         try require(Set(ping.keys) == ["status", "version"], "PingResponse has the wrong fields")
         let pingRequired = try requiredFields("PingResponse", schemas: schemas)
         try require(pingRequired == ["status", "version"], "PingResponse must require status and version")
+        let pingStatus = dictionary(ping["status"]) ?? [:]
+        try require(array(pingStatus["enum"])?.compactMap { $0 as? String } == ["ok"], "PingResponse.status must be ok")
         for field in ["status", "version"] {
             try require(dictionary(ping[field])?["type"] as? String == "string", "PingResponse.\(field) must be a string")
         }
