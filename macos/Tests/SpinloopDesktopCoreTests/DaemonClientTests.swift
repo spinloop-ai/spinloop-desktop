@@ -499,4 +499,60 @@ struct DaemonClientTests {
         #expect(error?.localizedDescription.contains("user:pass") == false)
         #expect(transport.requests.count == 1)
     }
+
+    @Test func testPingAndAliasListUseDaemonRoutesAndDecodeVersion() async throws {
+        let transport = FakeTransport { request in
+            switch request.url?.path {
+            case "/v1/ping":
+                return self.response(request, body: #"{"status":"ok","version":"1.68.0"}"#)
+            case "/v1/aliases":
+                return self.response(request, body: #"{"aliases":[{"alias":"zeta","status":"ok","provider":"llamacpp"},{"alias":"broken","status":"missing"}]}"#)
+            default:
+                return self.response(request, status: 404, body: #"{"error":"not found"}"#)
+            }
+        }
+        let client = URLSessionDaemonClient(
+            baseURL: URL(string: "http://127.0.0.1:4242")!,
+            token: "daemon-secret",
+            transport: transport
+        )
+
+        let ping = try await client.ping()
+        let aliases = try await client.listAliases()
+
+        #expect(ping.status == "ok")
+        #expect(ping.version == "1.68.0")
+        #expect(aliases.map(\.name) == ["zeta", "broken"])
+        #expect(aliases.map(\.status) == ["ok", "missing"])
+        #expect(transport.requests.map { $0.url?.path } == ["/v1/ping", "/v1/aliases"])
+        for request in transport.requests {
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer daemon-secret")
+        }
+    }
+
+    @Test func testPingRejectsInvalidStatusAndAliasListFailuresAreSanitised() async throws {
+        let invalidTransport = FakeTransport { request in
+            self.response(request, body: #"{"status":"down","version":"1.68.0"}"#)
+        }
+        let invalidClient = URLSessionDaemonClient(
+            baseURL: URL(string: "http://127.0.0.1:4242")!,
+            transport: invalidTransport
+        )
+        _ = await #expect(throws: DaemonClientError.invalidResponse(""), performing: {
+            _ = try await invalidClient.ping()
+        })
+
+        let secret = "alias-list-secret"
+        let failingTransport = FakeTransport { request in
+            self.response(request, status: 500, body: "{\"error\":\"\(secret)\"}")
+        }
+        let failingClient = URLSessionDaemonClient(
+            baseURL: URL(string: "http://127.0.0.1:4242")!,
+            transport: failingTransport
+        )
+        let error = await #expect(throws: DaemonClientError.httpStatus(500, ""), performing: {
+            _ = try await failingClient.listAliases()
+        })
+        #expect(error?.localizedDescription.contains(secret) == false)
+    }
 }

@@ -204,7 +204,7 @@ public final class DaemonProcessController: @unchecked Sendable {
         guard !FileManager.default.fileExists(atPath: connection.socketPath) else {
             throw DaemonProcessError.socketAlreadyExists
         }
-        guard let executable = try Self.resolveCLIPath(
+        guard let executable = try CLIDiscovery.resolve(
             configured: connection.cliPath,
             environment: environment
         ) else {
@@ -348,49 +348,6 @@ public final class DaemonProcessController: @unchecked Sendable {
         }
     }
 
-    private static func resolveCLIPath(
-        configured: String?,
-        environment: [String: String]
-    ) throws -> String? {
-        if let configured = configured?.trimmingCharacters(in: .whitespacesAndNewlines), !configured.isEmpty {
-            if configured.contains("/") {
-                guard isExecutable(configured) else { throw DaemonProcessError.cliNotFound }
-                return configured
-            }
-            if let resolved = firstExecutable(named: configured, in: environment["PATH"]) {
-                return resolved
-            }
-            throw DaemonProcessError.cliNotFound
-        }
-
-        let known = [
-            "/opt/homebrew/bin/spinloop",
-            "/usr/local/bin/spinloop",
-            "/usr/bin/spinloop",
-            (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/spinloop")
-        ]
-        if let known = known.first(where: isExecutable) { return known }
-        return firstExecutable(named: "spinloop", in: environment["PATH"])
-    }
-
-    private static func firstExecutable(named name: String, in pathValue: String?) -> String? {
-        guard let pathValue else { return nil }
-        for directory in pathValue.split(separator: ":", omittingEmptySubsequences: false) {
-            let candidate = (directory as NSString).appendingPathComponent(name)
-            if isExecutable(candidate) { return candidate }
-        }
-        return nil
-    }
-
-    private static func isExecutable(_ path: String) -> Bool {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
-              !isDirectory.boolValue,
-              FileManager.default.isExecutableFile(atPath: path) else {
-            return false
-        }
-        return true
-    }
 }
 
 @MainActor

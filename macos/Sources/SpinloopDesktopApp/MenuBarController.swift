@@ -11,6 +11,8 @@ public final class MenuBarController: NSObject {
     public private(set) var logWindowController: LogWindowController?
     public private(set) var settingsWindowController: SettingsWindowController?
     public private(set) var connection: ResolvedDaemonConnection?
+    public private(set) var isDaemonConnected = false
+    public private(set) var daemonVersion: String?
     public let daemonProcessController: any DaemonProcessControlling
 
     public private(set) var aliases: [Alias] = []
@@ -123,7 +125,6 @@ public final class MenuBarController: NSObject {
                         environment: self.environment
                     )
                     try self.applyConnection(resolved)
-                    self.reloadAliases()
                     _ = self.refresh()
                 },
                 openWindow: settingsWindowOpener
@@ -143,6 +144,11 @@ public final class MenuBarController: NSObject {
         starter = DaemonAliasStarter(client: newClient)
         connection = newConnection
         connectionConfigurationError = nil
+        isDaemonConnected = false
+        daemonVersion = nil
+        aliases = []
+        instances = []
+        metrics = [:]
         logWindowController?.updateClient(newClient)
     }
 
@@ -152,7 +158,6 @@ public final class MenuBarController: NSObject {
         item.button?.toolTip = SpinloopIcon.accessibilityName
         item.menu = menu
         statusItem = item
-        reloadAliases()
         refresh()
         startPolling()
     }
@@ -165,6 +170,8 @@ public final class MenuBarController: NSObject {
     public func stopPolling() {
         pollingTask?.cancel()
         pollingTask = nil
+        refreshTask?.cancel()
+        refreshTask = nil
     }
 
     private func startPolling() {
@@ -180,18 +187,7 @@ public final class MenuBarController: NSObject {
     }
 
     public func reloadAliases() {
-        do {
-            let directory = try ConfigurationDiscovery.directory(
-                explicit: defaults.string(forKey: AppSettings.configDirectoryKey),
-                environment: environment
-            )
-            aliases = try AliasStore.load(directory: directory)
-            aliasErrorMessage = nil
-        } catch {
-            aliases = []
-            aliasErrorMessage = error.localizedDescription
-        }
-        rebuildMenu()
+        _ = refresh()
     }
 
     @discardableResult
@@ -200,15 +196,22 @@ public final class MenuBarController: NSObject {
         refreshGeneration += 1
         let generation = refreshGeneration
         if let configurationError = connectionConfigurationError {
+            isDaemonConnected = false
+            daemonVersion = nil
+            aliases = []
+            instances = []
+            metrics = [:]
             daemonErrorMessage = configurationError
-            stale = !instances.isEmpty
+            stale = false
             rebuildMenu()
             return Task {}
         }
         let task = Task { @MainActor in
             do {
+                let ping = try await self.client.ping()
+                let freshAliases = try await self.client.listAliases()
                 let freshInstances = try await self.client.listInstances()
-                var freshMetrics = self.metrics
+                var freshMetrics: [String: EngineMetrics] = [:]
                 var metricsError: Error?
                 for instance in freshInstances {
                     guard let id = instance.instanceId, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -221,6 +224,9 @@ public final class MenuBarController: NSObject {
                     }
                 }
                 guard generation == self.refreshGeneration, !Task.isCancelled else { return }
+                self.isDaemonConnected = true
+                self.daemonVersion = ping.version
+                self.aliases = freshAliases
                 self.instances = freshInstances
                 self.metrics = freshMetrics
                 self.stale = metricsError != nil
@@ -228,7 +234,12 @@ public final class MenuBarController: NSObject {
                 self.rebuildMenu()
             } catch {
                 guard generation == self.refreshGeneration, !Task.isCancelled else { return }
-                self.stale = !self.instances.isEmpty
+                self.isDaemonConnected = false
+                self.daemonVersion = nil
+                self.aliases = []
+                self.instances = []
+                self.metrics = [:]
+                self.stale = false
                 self.daemonErrorMessage = error.localizedDescription
                 self.rebuildMenu()
             }
@@ -238,10 +249,12 @@ public final class MenuBarController: NSObject {
     }
 
     private func configurationBlocked() -> Bool {
-        guard let configurationError = connectionConfigurationError else { return false }
-        daemonErrorMessage = configurationError
-        rebuildMenu()
-        return true
+        guard connectionConfigurationError == nil && isDaemonConnected else {
+            daemonErrorMessage = connectionConfigurationError ?? "Not connected to a daemon. Start Spinloop or check Settings."
+            rebuildMenu()
+            return true
+        }
+        return false
     }
 
     @discardableResult
@@ -346,6 +359,11 @@ public final class MenuBarController: NSObject {
     @discardableResult
     public func startAlias(_ alias: Alias) -> Task<Void, Never> {
         if configurationBlocked() { return Task {} }
+        guard alias.status == "ok" else {
+            aliasErrorMessage = DaemonClientError.invalidAlias("").localizedDescription
+            rebuildMenu()
+            return Task {}
+        }
         lastStartedInstanceID = nil
         return Task { @MainActor in
             do {
@@ -397,50 +415,62 @@ public final class MenuBarController: NSObject {
         if let lastStartedInstanceID {
             menu.addItem(disabledItem("Started instance: \(lastStartedInstanceID)"))
         }
-        if instances.isEmpty {
-            menu.addItem(disabledItem("No engine instances"))
+        if !isDaemonConnected {
+            menu.addItem(disabledItem("Not connected to a daemon"))
+            let reload = NSMenuItem(title: "Reload Aliases", action: #selector(reloadAliasesItem), keyEquivalent: "")
+            reload.target = self
+            reload.isEnabled = false
+            menu.addItem(reload)
         } else {
-            for instance in instances {
-                let instanceMetrics = instance.instanceId.flatMap { metrics[$0] }
-                menu.addItem(disabledItem("\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))"))
-                menu.addItem(disabledItem("Identity: \(MenuPresentation.identity(instance, instanceMetrics))"))
-                menu.addItem(disabledItem("Uptime: \(MenuPresentation.uptime(instance, instanceMetrics))"))
-                for line in MenuPresentation.metricsLines(instanceMetrics) {
-                    menu.addItem(disabledItem(line))
+            if instances.isEmpty {
+                menu.addItem(disabledItem("No engine instances"))
+            } else {
+                for instance in instances {
+                    let instanceMetrics = instance.instanceId.flatMap { metrics[$0] }
+                    menu.addItem(disabledItem("\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))"))
+                    menu.addItem(disabledItem("Identity: \(MenuPresentation.identity(instance, instanceMetrics))"))
+                    menu.addItem(disabledItem("Uptime: \(MenuPresentation.uptime(instance, instanceMetrics))"))
+                    for line in MenuPresentation.metricsLines(instanceMetrics) {
+                        menu.addItem(disabledItem(line))
+                    }
+                    if let id = instance.instanceId, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let stop = NSMenuItem(title: "Stop \(id)", action: #selector(stopInstanceItem(_:)), keyEquivalent: "")
+                        stop.target = self
+                        stop.representedObject = id
+                        menu.addItem(stop)
+                        let logs = NSMenuItem(title: "View Logs…", action: #selector(viewLogsItem(_:)), keyEquivalent: "")
+                        logs.target = self
+                        logs.representedObject = id
+                        menu.addItem(logs)
+                    }
+                    menu.addItem(NSMenuItem.separator())
                 }
-                if let id = instance.instanceId, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let stop = NSMenuItem(title: "Stop \(id)", action: #selector(stopInstanceItem(_:)), keyEquivalent: "")
-                    stop.target = self
-                    stop.representedObject = id
-                    menu.addItem(stop)
-                    let logs = NSMenuItem(title: "View Logs…", action: #selector(viewLogsItem(_:)), keyEquivalent: "")
-                    logs.target = self
-                    logs.representedObject = id
-                    menu.addItem(logs)
-                }
-                menu.addItem(NSMenuItem.separator())
             }
-        }
 
-        menu.addItem(disabledItem("Aliases"))
-        if aliases.isEmpty {
-            menu.addItem(disabledItem("No registered aliases"))
-        } else {
-            for alias in aliases {
-                let start = NSMenuItem(title: "Start \(alias.name)", action: #selector(startAliasItem(_:)), keyEquivalent: "")
-                start.target = self
-                start.representedObject = alias
-                menu.addItem(start)
+            menu.addItem(disabledItem("Aliases"))
+            if aliases.isEmpty {
+                menu.addItem(disabledItem("No registered aliases"))
+            } else {
+                for alias in aliases {
+                    if alias.status == "ok" {
+                        let start = NSMenuItem(title: "Start \(alias.name)", action: #selector(startAliasItem(_:)), keyEquivalent: "")
+                        start.target = self
+                        start.representedObject = alias
+                        menu.addItem(start)
+                    } else {
+                        menu.addItem(disabledItem("\(alias.name) — unavailable"))
+                    }
+                }
             }
+            menu.addItem(NSMenuItem.separator())
+            let stopAll = NSMenuItem(title: "Stop All Engines…", action: #selector(confirmStopAll), keyEquivalent: "")
+            stopAll.target = self
+            menu.addItem(stopAll)
+            menu.addItem(NSMenuItem.separator())
+            let reload = NSMenuItem(title: "Reload Aliases", action: #selector(reloadAliasesItem), keyEquivalent: "")
+            reload.target = self
+            menu.addItem(reload)
         }
-        menu.addItem(NSMenuItem.separator())
-        let stopAll = NSMenuItem(title: "Stop All Engines…", action: #selector(confirmStopAll), keyEquivalent: "")
-        stopAll.target = self
-        menu.addItem(stopAll)
-        menu.addItem(NSMenuItem.separator())
-        let reload = NSMenuItem(title: "Reload Aliases", action: #selector(reloadAliasesItem), keyEquivalent: "")
-        reload.target = self
-        menu.addItem(reload)
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: "")
         settings.target = self
         menu.addItem(settings)

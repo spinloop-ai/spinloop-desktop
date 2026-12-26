@@ -95,6 +95,8 @@ public struct URLSessionHTTPTransport: HTTPTransport {
 }
 
 public protocol DaemonClient: Sendable {
+    func ping() async throws -> PingResponse
+    func listAliases() async throws -> [Alias]
     func listInstances() async throws -> [EngineInstance]
     func status(instanceId: String) async throws -> EngineInstance
     func metrics(instanceId: String) async throws -> EngineMetrics
@@ -108,6 +110,14 @@ public protocol DaemonClient: Sendable {
 /// Existing instance-only clients remain source-compatible. They fail closed
 /// with a sanitised error unless they explicitly implement the alias operations.
 public extension DaemonClient {
+    func ping() async throws -> PingResponse {
+        throw DaemonClientError.transportFailure
+    }
+
+    func listAliases() async throws -> [Alias] {
+        throw DaemonClientError.aliasOperationUnsupported
+    }
+
     func aliasMetadata(alias: String) async throws -> AliasMetadataResponse {
         throw DaemonClientError.aliasOperationUnsupported
     }
@@ -160,6 +170,22 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         self.tokenProvider = tokenProvider
         self.transport = transport
         self.decoder = JSONDecoder()
+    }
+
+    public func ping() async throws -> PingResponse {
+        let response: PingResponse = try await send(.get, path: "/v1/ping")
+        guard response.status == "ok" else {
+            throw DaemonClientError.invalidResponse("")
+        }
+        return response
+    }
+
+    public func listAliases() async throws -> [Alias] {
+        let response: AliasListResponse = try await send(.get, path: "/v1/aliases")
+        return try response.aliases.map { entry in
+            let name = try Self.validAlias(entry.alias)
+            return Alias(name: name, status: entry.status)
+        }
     }
 
     public func listInstances() async throws -> [EngineInstance] {
