@@ -14,6 +14,7 @@ public final class SettingsWindowController: NSObject {
     private let environment: [String: String]
     private let apply: (DaemonConnectionSettings) throws -> Void
     private let openWindow: ((NSWindow) -> Void)?
+    private let windowPresentation: WindowPresentation
     private let cliDiscovery: ([String: String]) -> String?
     private var errorField: NSTextField?
 
@@ -22,12 +23,14 @@ public final class SettingsWindowController: NSObject {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         apply: @escaping (DaemonConnectionSettings) throws -> Void,
         openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil,
         cliDiscovery: (([String: String]) -> String?)? = nil
     ) {
         self.defaults = defaults
         self.environment = environment
         self.apply = apply
         self.openWindow = openWindow
+        self.windowPresentation = windowPresentation ?? WindowPresentation()
         self.cliDiscovery = cliDiscovery ?? { CLIDiscovery.discover(environment: $0) }
         super.init()
     }
@@ -43,7 +46,7 @@ public final class SettingsWindowController: NSObject {
             if let openWindow {
                 openWindow(window)
             } else {
-                window.makeKeyAndOrderFront(nil)
+                windowPresentation.present(window)
             }
         }
     }

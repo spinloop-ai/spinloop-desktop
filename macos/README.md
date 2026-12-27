@@ -19,6 +19,8 @@ The packaging script creates a real `.app` bundle with `LSUIElement=true`, so th
 
 **About…** opens a native window showing the desktop app's version and a link to [spinloop.ai](https://spinloop.ai). When the configured daemon is available, opening the window requests `GET /v1/ping` once and displays its reported `version`. If the daemon is unavailable or the response is invalid, the daemon version is **Unavailable** without hiding the desktop version or website link; there is no background polling.
 
+Settings, Logs, and About share the same native-window presentation behaviour: the app activates itself before ordering the requested window forward and making it key. Reopening one of these windows reuses the existing window rather than creating a duplicate.
+
 Packaged apps use the exact HEAD tag without its leading `v` as the user-visible bundle version. Untagged development builds use `dev`. For a deterministic package check, pass an explicit version as the second argument: `./Scripts/package-app.sh release 1.2.3`.
 
 ## Configuration and launchd
@@ -42,6 +44,8 @@ The app lists instances from `GET /v1/engines` and reads `GET /v1/engines/{insta
 Engine submenu entries show current CPU, memory, GPU, generation-speed, and prompt gauges, with inline sparklines when the same metrics response supplies retained `history`. Missing current values are **Unavailable** and missing samples are gaps rather than zero. Stopped engines can retain their history sparklines without invented current figures. The contract tests require the history schemas as well as the metrics route; no additional daemon endpoint is needed.
 
 The app polls `GET /v1/ping` every five seconds and retains the returned daemon version for compatibility checks. A successful ping is followed by daemon alias, instance, and per-instance metrics refreshes. Missing optional values are labelled **Unavailable**, never converted to zero. If metrics fail, previous values are labelled **Stale data**; if ping or the daemon data refresh fails, the app is disconnected, the **Engines** and **Aliases** submenus are hidden, and other daemon-dependent actions are disabled. Local daemon lifecycle controls, Settings, and Quit remain available. Refresh work is cancelled when a newer refresh starts or the app shuts down.
+
+An unchanged poll retains the existing menu items and submenu instances instead of rebuilding them. If data changes while a menu or submenu is open, the redraw is deferred until the menu closes so the open submenu is not destroyed; explicit actions use the same guarded update path.
 
 While connected, the top-level menu contains **Engines (N running)** and **Aliases** submenus. The engine count includes only instances whose daemon state is `running`; stopped and crashed instances remain visible in the submenu without increasing the count. **Stop All Engines…** is in the engine submenu, and **Reload Aliases** is in the alias submenu. Alias entries retain the daemon’s returned order, and unavailable entries cannot be started.
 

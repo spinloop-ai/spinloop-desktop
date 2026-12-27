@@ -18,6 +18,7 @@ public final class AboutWindowController: NSObject {
     private var client: any DaemonClient
     private let versionProvider: () -> String
     private let openWindow: ((NSWindow) -> Void)?
+    private let windowPresentation: WindowPresentation
     private let openURL: (URL) -> Void
     private var loadTask: Task<Void, Never>?
     private var generation = 0
@@ -26,11 +27,13 @@ public final class AboutWindowController: NSObject {
         client: any DaemonClient,
         versionProvider: @escaping () -> String = { AppVersion.current() },
         openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil,
         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
         self.client = client
         self.versionProvider = versionProvider
         self.openWindow = openWindow
+        self.windowPresentation = windowPresentation ?? WindowPresentation()
         self.openURL = openURL
         super.init()
     }
@@ -77,7 +80,7 @@ public final class AboutWindowController: NSObject {
             if let openWindow {
                 openWindow(window)
             } else {
-                window.makeKeyAndOrderFront(nil)
+                windowPresentation.present(window)
             }
         }
     }

@@ -14,6 +14,14 @@ private func allMenuItems(_ menu: NSMenu) -> [NSMenuItem] {
     }
 }
 
+private func drainMainQueue() async {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.main.async {
+            continuation.resume()
+        }
+    }
+}
+
 private final class ControllerTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [URLRequest] = []
@@ -853,6 +861,84 @@ struct MenuBarControllerTests {
         #expect(client.stopRequests.isEmpty)
         #expect(client.logRequests.isEmpty)
         #expect(controller.errorMessage == nil)
+    }
+
+    @Test func testPollWithUnchangedPresentationRetainsMenuAndSubmenuInstances() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.aliases = [Alias(name: "registered")]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        let originalItems = controller.menu.items
+        let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+        let originalAliasesItem = try #require(controller.menu.items.first { $0.title == "Aliases" })
+        let originalAliasesMenu = try #require(originalAliasesItem.submenu)
+
+        await controller.refresh().value
+
+        // This field is not rendered by the menu and must not cause a redraw.
+        client.metricsResponse = EngineMetrics(lastActiveAt: "later")
+        await controller.refresh().value
+
+        #expect(controller.menu.items.count == originalItems.count)
+        for (current, original) in zip(controller.menu.items, originalItems) {
+            #expect(current === original)
+        }
+        #expect(controller.menu.items.first { $0.title.hasPrefix("Engines (") } === originalEnginesItem)
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+        #expect(controller.menu.items.first { $0.title == "Aliases" } === originalAliasesItem)
+        #expect(originalAliasesItem.submenu === originalAliasesMenu)
+    }
+
+    @Test func testChangedMetricsDefersMenuRebuildUntilClose() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 10))
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalItems = controller.menu.items
+        let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+
+        controller.menuWillOpen(controller.menu)
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 90))
+        await controller.refresh().value
+
+        #expect(controller.menu.items.count == originalItems.count)
+        for (current, original) in zip(controller.menu.items, originalItems) {
+            #expect(current === original)
+        }
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+
+        let updatedEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        #expect(updatedEnginesItem !== originalEnginesItem)
+        let chartRows = updatedEnginesItem.submenu?.items.compactMap { $0.view as? MetricChartView } ?? []
+        #expect(chartRows.contains { $0.row.label == "CPU" && $0.row.current == 90 })
+    }
+
+    @Test func testExplicitActionAlsoDefersMenuUpdateWhileOpen() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalItems = controller.menu.items
+
+        controller.menuWillOpen(controller.menu)
+        await controller.stopAll(confirmed: false).value
+
+        #expect(controller.errorMessage?.contains("confirmation") == true)
+        for (current, original) in zip(controller.menu.items, originalItems) {
+            #expect(current === original)
+        }
+
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+        #expect(allMenuItems(controller.menu).contains { $0.title == controller.errorMessage })
     }
 
     @Test func testConnectedMenuUsesSubmenusAndRunningCount() async throws {
