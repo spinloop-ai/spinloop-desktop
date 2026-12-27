@@ -261,11 +261,23 @@ struct ContractTests {
         let statusRequired = try requiredFields("StatusResponse", schemas: schemas)
         try require(statusRequired.contains("state"), "StatusResponse must require state")
         let stats = try flattenedProperties("Stats", schemas: schemas)
-        for field in ["instanceId", "state", "tokens", "cpu", "memory"] {
+        for field in ["instanceId", "state", "tokens", "gpus", "cpu", "memory", "speed", "promptProgress", "history"] {
             try require(stats[field] != nil, "Stats is missing \(field)")
         }
         let statsRequired = try requiredFields("Stats", schemas: schemas)
         try require(statsRequired.contains("state"), "Stats must require state")
+        let history = try flattenedProperties("HistorySample", schemas: schemas)
+        for field in ["t", "c", "m", "s", "p", "g"] {
+            try require(history[field] != nil, "HistorySample is missing \(field)")
+        }
+        let historyRequired = try requiredFields("HistorySample", schemas: schemas)
+        try require(historyRequired == ["t"], "HistorySample must require only t")
+        let historyGPU = try flattenedProperties("HistoryGPU", schemas: schemas)
+        for field in ["i", "u", "m"] {
+            try require(historyGPU[field] != nil, "HistoryGPU is missing \(field)")
+        }
+        let historyGPURequired = try requiredFields("HistoryGPU", schemas: schemas)
+        try require(historyGPURequired == ["i", "u"], "HistoryGPU must require i and u")
         let logs = try flattenedProperties("LogsResponse", schemas: schemas)
         for field in ["content", "nextOffset", "size", "missing", "staleOffset", "path"] {
             try require(logs[field] != nil, "LogsResponse is missing \(field)")

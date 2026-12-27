@@ -1,8 +1,30 @@
 import AppKit
 import SpinloopDesktopCore
 
+private struct EngineMenuSnapshot: Equatable {
+    let heading: String
+    let identity: String
+    let uptime: String
+    let charts: [MetricChartRow]
+    let metricLines: [String]
+    let actionID: String?
+}
+
+private struct MenuSnapshot: Equatable {
+    let startEnabled: Bool
+    let stopEnabled: Bool
+    let lifecycleMessage: String?
+    let stale: Bool
+    let errorMessage: String?
+    let lastStartedInstanceID: String?
+    let isDaemonConnected: Bool
+    let runningCount: Int
+    let engines: [EngineMenuSnapshot]
+    let aliases: [Alias]
+}
+
 @MainActor
-public final class MenuBarController: NSObject {
+public final class MenuBarController: NSObject, NSMenuDelegate {
     public let defaults: UserDefaults
     public let environment: [String: String]
     public private(set) var client: DaemonClient
@@ -31,12 +53,24 @@ public final class MenuBarController: NSObject {
     private var connectionConfigurationError: String?
     private let daemonTokenProvider: (any DaemonTokenProviding)?
     private let daemonTransport: (any HTTPTransport)?
+    private let windowPresentation: WindowPresentation
 
     private var statusItem: NSStatusItem?
     public private(set) var menu = NSMenu()
     private var refreshTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
+    private var lifecycleTask: Task<Void, Never>?
     private var refreshGeneration = 0
+    private var initialConnectionAttempt = true
+    private var renderedMenuSnapshot: MenuSnapshot?
+    private var pendingMenuSnapshot: MenuSnapshot?
+    private var isMenuOpen = false
+
+    private var usesExplicitHTTPConnection: Bool {
+        guard let connection else { return false }
+        if case .http = connection.endpoint { return true }
+        return false
+    }
 
     public init(
         client: DaemonClient? = nil,
@@ -50,7 +84,8 @@ public final class MenuBarController: NSObject {
         daemonProcessController: (any DaemonProcessControlling)? = nil,
         settingsWindowController: SettingsWindowController? = nil,
         settingsWindowOpener: ((NSWindow) -> Void)? = nil,
-        aboutWindowController: AboutWindowController? = nil
+        aboutWindowController: AboutWindowController? = nil,
+        windowPresentation: WindowPresentation? = nil
     ) {
         self.defaults = defaults
         self.environment = environment
@@ -59,6 +94,7 @@ public final class MenuBarController: NSObject {
         self.settingsWindowController = settingsWindowController
         self.aboutWindowController = aboutWindowController
         self.daemonTransport = daemonTransport
+        self.windowPresentation = windowPresentation ?? WindowPresentation()
         self.daemonProcessController = daemonProcessController ?? DaemonProcessController()
         let provider = ProcessDaemonTokenProvider(environment: environment)
         self.daemonTokenProvider = client == nil ? provider : nil
@@ -72,19 +108,24 @@ public final class MenuBarController: NSObject {
             resolvedStarter = starter ?? DaemonAliasStarter(client: client)
         } else {
             do {
-                let daemonURL: String?
-                if defaults.object(forKey: AppSettings.daemonURLKey) != nil {
-                    daemonURL = defaults.string(forKey: AppSettings.daemonURLKey)
+                let resolved: ResolvedDaemonConnection
+                if let connection {
+                    resolved = connection
                 } else {
-                    daemonURL = environment["SPINLOOP_DAEMON_URL"]
+                    let daemonURL: String?
+                    if defaults.object(forKey: AppSettings.daemonURLKey) != nil {
+                        daemonURL = defaults.string(forKey: AppSettings.daemonURLKey)
+                    } else {
+                        daemonURL = environment["SPINLOOP_DAEMON_URL"]
+                    }
+                    let settings = DaemonConnectionSettings(
+                        cliPath: defaults.string(forKey: AppSettings.cliPathKey),
+                        configurationDirectory: defaults.string(forKey: AppSettings.configDirectoryKey),
+                        socketPath: defaults.string(forKey: AppSettings.socketPathKey),
+                        daemonURL: daemonURL
+                    )
+                    resolved = try DaemonConnectionResolver.resolve(settings: settings, environment: environment)
                 }
-                let settings = DaemonConnectionSettings(
-                    cliPath: defaults.string(forKey: AppSettings.cliPathKey),
-                    configurationDirectory: defaults.string(forKey: AppSettings.configDirectoryKey),
-                    socketPath: defaults.string(forKey: AppSettings.socketPathKey),
-                    daemonURL: daemonURL
-                )
-                let resolved = try DaemonConnectionResolver.resolve(settings: settings, environment: environment)
                 resolvedConnection = resolved
                 resolvedClient = try DaemonClientFactory.makeClient(
                     connection: resolved,
@@ -115,7 +156,10 @@ public final class MenuBarController: NSObject {
         self.connectionConfigurationError = configurationError
         super.init()
         if self.logWindowController == nil {
-            self.logWindowController = LogWindowController(client: resolvedClient)
+            self.logWindowController = LogWindowController(
+                client: resolvedClient,
+                windowPresentation: self.windowPresentation
+            )
         }
         if self.settingsWindowController == nil {
             self.settingsWindowController = SettingsWindowController(
@@ -130,15 +174,20 @@ public final class MenuBarController: NSObject {
                     try self.applyConnection(resolved)
                     _ = self.refresh()
                 },
-                openWindow: settingsWindowOpener
+                openWindow: settingsWindowOpener,
+                windowPresentation: self.windowPresentation
             )
         }
         if self.aboutWindowController == nil {
-            self.aboutWindowController = AboutWindowController(client: resolvedClient)
+            self.aboutWindowController = AboutWindowController(
+                client: resolvedClient,
+                windowPresentation: self.windowPresentation
+            )
         } else {
             self.aboutWindowController?.updateClient(resolvedClient)
         }
         menu.title = "Spinloop"
+        menu.delegate = self
     }
 
     /// Applies a resolved connection to every component that uses the daemon.
@@ -152,35 +201,69 @@ public final class MenuBarController: NSObject {
         starter = DaemonAliasStarter(client: newClient)
         connection = newConnection
         connectionConfigurationError = nil
+        initialConnectionAttempt = true
         isDaemonConnected = false
         daemonVersion = nil
+        daemonErrorMessage = nil
         aliases = []
         instances = []
         metrics = [:]
+        stale = false
         logWindowController?.updateClient(newClient)
         aboutWindowController?.updateClient(newClient)
     }
 
-    public func start() {
+    @discardableResult
+    public func start() -> Task<Void, Never> {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = SpinloopIcon.makeImage()
         item.button?.toolTip = SpinloopIcon.accessibilityName
         item.menu = menu
         statusItem = item
-        refresh()
-        startPolling()
+        requestMenuUpdate()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.prepareDaemonForLaunch()
+            guard !Task.isCancelled else { return }
+            self.startPolling()
+        }
+        lifecycleTask = task
+        return task
+    }
+
+    private func prepareDaemonForLaunch() async {
+        guard let connection,
+              !usesExplicitHTTPConnection,
+              daemonProcessController.state == .idle,
+              !FileManager.default.fileExists(atPath: connection.socketPath) else {
+            _ = refresh()
+            return
+        }
+        await startSpinloop().value
     }
 
     deinit {
+        lifecycleTask?.cancel()
         pollingTask?.cancel()
         refreshTask?.cancel()
     }
 
     public func stopPolling() {
+        lifecycleTask?.cancel()
+        lifecycleTask = nil
         pollingTask?.cancel()
         pollingTask = nil
         refreshTask?.cancel()
         refreshTask = nil
+    }
+
+    /// Stops polling and terminates only a child owned by the process
+    /// controller. External HTTP and read-only UDS connections have no child
+    /// to signal.
+    public func shutdown() async throws {
+        stopPolling()
+        guard daemonProcessController.state != .idle else { return }
+        try await daemonProcessController.shutdown()
     }
 
     private func startPolling() {
@@ -205,6 +288,7 @@ public final class MenuBarController: NSObject {
         refreshGeneration += 1
         let generation = refreshGeneration
         if let configurationError = connectionConfigurationError {
+            initialConnectionAttempt = false
             isDaemonConnected = false
             daemonVersion = nil
             aliases = []
@@ -212,12 +296,16 @@ public final class MenuBarController: NSObject {
             metrics = [:]
             daemonErrorMessage = configurationError
             stale = false
-            rebuildMenu()
+            requestMenuUpdate()
             return Task {}
         }
         let task = Task { @MainActor in
+            var pingSucceeded = false
             do {
                 let ping = try await self.client.ping()
+                pingSucceeded = true
+                // Data and metrics requests are allowed only after the ping
+                // has established an authenticated connection.
                 let freshAliases = try await self.client.listAliases()
                 let freshInstances = try await self.client.listInstances()
                 var freshMetrics: [String: EngineMetrics] = [:]
@@ -233,6 +321,7 @@ public final class MenuBarController: NSObject {
                     }
                 }
                 guard generation == self.refreshGeneration, !Task.isCancelled else { return }
+                self.initialConnectionAttempt = false
                 self.isDaemonConnected = true
                 self.daemonVersion = ping.version
                 self.aliases = freshAliases
@@ -240,17 +329,19 @@ public final class MenuBarController: NSObject {
                 self.metrics = freshMetrics
                 self.stale = metricsError != nil
                 self.daemonErrorMessage = metricsError?.localizedDescription
-                self.rebuildMenu()
+                self.requestMenuUpdate()
             } catch {
                 guard generation == self.refreshGeneration, !Task.isCancelled else { return }
+                let suppressInitialError = !pingSucceeded && self.initialConnectionAttempt
+                self.initialConnectionAttempt = false
                 self.isDaemonConnected = false
                 self.daemonVersion = nil
                 self.aliases = []
                 self.instances = []
                 self.metrics = [:]
                 self.stale = false
-                self.daemonErrorMessage = error.localizedDescription
-                self.rebuildMenu()
+                self.daemonErrorMessage = suppressInitialError ? nil : error.localizedDescription
+                self.requestMenuUpdate()
             }
         }
         refreshTask = task
@@ -259,8 +350,10 @@ public final class MenuBarController: NSObject {
 
     private func configurationBlocked() -> Bool {
         guard connectionConfigurationError == nil && isDaemonConnected else {
-            daemonErrorMessage = connectionConfigurationError ?? "Not connected to a daemon. Start Spinloop or check Settings."
-            rebuildMenu()
+            if let connectionConfigurationError {
+                daemonErrorMessage = connectionConfigurationError
+            }
+            requestMenuUpdate()
             return true
         }
         return false
@@ -276,16 +369,16 @@ public final class MenuBarController: NSObject {
                     try await self.client.stop(request)
                     self.stale = true
                     self.daemonErrorMessage = nil
-                    self.rebuildMenu()
+                    self.requestMenuUpdate()
                     _ = self.refresh()
                 } catch {
                     self.daemonErrorMessage = error.localizedDescription
-                    self.rebuildMenu()
+                    self.requestMenuUpdate()
                 }
             }
         } catch {
             daemonErrorMessage = error.localizedDescription
-            rebuildMenu()
+            requestMenuUpdate()
             return Task {}
         }
     }
@@ -302,16 +395,16 @@ public final class MenuBarController: NSObject {
                     try await self.client.stop(request)
                     self.stale = true
                     self.daemonErrorMessage = nil
-                    self.rebuildMenu()
+                    self.requestMenuUpdate()
                     _ = self.refresh()
                 } catch {
                     self.daemonErrorMessage = error.localizedDescription
-                    self.rebuildMenu()
+                    self.requestMenuUpdate()
                 }
             }
         } catch {
             daemonErrorMessage = error.localizedDescription
-            rebuildMenu()
+            requestMenuUpdate()
             return Task {}
         }
     }
@@ -326,7 +419,7 @@ public final class MenuBarController: NSObject {
     public func showAbout() -> Task<Void, Never> {
         if let configurationError = connectionConfigurationError {
             daemonErrorMessage = configurationError
-            rebuildMenu()
+            requestMenuUpdate()
             return Task {}
         }
         return aboutWindowController?.show() ?? Task {}
@@ -335,9 +428,14 @@ public final class MenuBarController: NSObject {
     @discardableResult
     public func startSpinloop() -> Task<Void, Never> {
         Task { @MainActor in
+            guard !usesExplicitHTTPConnection else {
+                lifecycleErrorMessage = "Local daemon controls are disabled while a daemon URL is configured. Open Settings to choose UDS."
+                requestMenuUpdate()
+                return
+            }
             guard let connection else {
                 lifecycleErrorMessage = "Daemon connection is not configured. Open Settings and try again."
-                rebuildMenu()
+                requestMenuUpdate()
                 return
             }
             do {
@@ -356,7 +454,7 @@ public final class MenuBarController: NSObject {
                 _ = refresh()
             } catch {
                 lifecycleErrorMessage = error.localizedDescription
-                rebuildMenu()
+                requestMenuUpdate()
             }
         }
     }
@@ -364,13 +462,19 @@ public final class MenuBarController: NSObject {
     @discardableResult
     public func stopSpinloop(confirmed: Bool) -> Task<Void, Never> {
         Task { @MainActor in
+            guard !usesExplicitHTTPConnection else {
+                lifecycleErrorMessage = "Local daemon controls are disabled while a daemon URL is configured. Open Settings to choose UDS."
+                requestMenuUpdate()
+                return
+            }
             do {
                 try await daemonProcessController.stop(confirmed: confirmed)
                 lifecycleErrorMessage = nil
+                initialConnectionAttempt = true
                 _ = refresh()
             } catch {
                 lifecycleErrorMessage = error.localizedDescription
-                rebuildMenu()
+                requestMenuUpdate()
             }
         }
     }
@@ -380,7 +484,7 @@ public final class MenuBarController: NSObject {
         if configurationBlocked() { return Task {} }
         guard alias.status == "ok" else {
             aliasErrorMessage = DaemonClientError.invalidAlias("").localizedDescription
-            rebuildMenu()
+            requestMenuUpdate()
             return Task {}
         }
         lastStartedInstanceID = nil
@@ -394,27 +498,93 @@ public final class MenuBarController: NSObject {
                 aliasErrorMessage = nil
                 daemonErrorMessage = nil
                 stale = true
-                rebuildMenu()
+                requestMenuUpdate()
                 _ = self.refresh()
             } catch {
                 lastStartedInstanceID = nil
                 aliasErrorMessage = error.localizedDescription
-                rebuildMenu()
+                requestMenuUpdate()
             }
         }
+    }
+
+    private func requestMenuUpdate() {
+        let snapshot = makeMenuSnapshot()
+        if snapshot == renderedMenuSnapshot {
+            pendingMenuSnapshot = nil
+            return
+        }
+        guard !isMenuOpen else {
+            pendingMenuSnapshot = snapshot
+            return
+        }
+        rebuildMenu()
+        renderedMenuSnapshot = snapshot
+        pendingMenuSnapshot = nil
+    }
+
+    private func makeMenuSnapshot() -> MenuSnapshot {
+        let processState = daemonProcessController.state
+        let lifecycleMessage: String?
+        if usesExplicitHTTPConnection {
+            lifecycleMessage = "Using configured daemon URL; local lifecycle controls are disabled"
+        } else if processState == .idle {
+            lifecycleMessage = nil
+        } else {
+            let stateTitle: String
+            switch processState {
+            case .idle: stateTitle = "stopped"
+            case .starting: stateTitle = "starting"
+            case .running: stateTitle = "running"
+            case .stopping: stateTitle = "stopping"
+            }
+            lifecycleMessage = "Daemon: \(stateTitle)"
+        }
+
+        let engineSnapshots = instances.map { instance -> EngineMenuSnapshot in
+            let instanceMetrics = instance.instanceId.flatMap { metrics[$0] }
+            let actionID = instance.instanceId.flatMap { id in
+                id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : id
+            }
+            return EngineMenuSnapshot(
+                heading: "\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))",
+                identity: MenuPresentation.identity(instance, instanceMetrics),
+                uptime: MenuPresentation.uptime(instance, instanceMetrics),
+                charts: MetricChartPresentation.rows(instanceMetrics),
+                metricLines: MenuPresentation.metricsLines(instanceMetrics).filter {
+                    !MetricChartPresentation.isResourceMetricLine($0)
+                },
+                actionID: actionID
+            )
+        }
+
+        return MenuSnapshot(
+            startEnabled: !usesExplicitHTTPConnection && connection != nil && processState == .idle,
+            stopEnabled: !usesExplicitHTTPConnection && (processState == .running || processState == .starting),
+            lifecycleMessage: lifecycleMessage,
+            stale: stale,
+            errorMessage: errorMessage,
+            lastStartedInstanceID: lastStartedInstanceID,
+            isDaemonConnected: isDaemonConnected,
+            runningCount: isDaemonConnected ? instances.filter { $0.state.isRunning }.count : 0,
+            engines: isDaemonConnected ? engineSnapshots : [],
+            aliases: isDaemonConnected ? aliases : []
+        )
     }
 
     private func rebuildMenu() {
         menu.removeAllItems()
         let startDaemon = NSMenuItem(title: "Start Spinloop", action: #selector(startSpinloopItem), keyEquivalent: "")
         startDaemon.target = self
-        startDaemon.isEnabled = connection != nil && daemonProcessController.state == .idle
+        startDaemon.isEnabled = !usesExplicitHTTPConnection && connection != nil && daemonProcessController.state == .idle
         menu.addItem(startDaemon)
         let stopDaemon = NSMenuItem(title: "Stop Spinloop", action: #selector(stopSpinloopItem), keyEquivalent: "")
         stopDaemon.target = self
-        stopDaemon.isEnabled = daemonProcessController.state == .running || daemonProcessController.state == .starting
+        stopDaemon.isEnabled = !usesExplicitHTTPConnection && (daemonProcessController.state == .running || daemonProcessController.state == .starting)
         menu.addItem(stopDaemon)
-        if daemonProcessController.state != .idle {
+        if usesExplicitHTTPConnection {
+            menu.addItem(disabledItem("Using configured daemon URL; local lifecycle controls are disabled"))
+        } else if daemonProcessController.state != .idle {
             let stateTitle: String
             switch daemonProcessController.state {
             case .idle: stateTitle = "stopped"
@@ -436,59 +606,74 @@ public final class MenuBarController: NSObject {
         }
         if !isDaemonConnected {
             menu.addItem(disabledItem("Not connected to a daemon"))
-            let reload = NSMenuItem(title: "Reload Aliases", action: #selector(reloadAliasesItem), keyEquivalent: "")
-            reload.target = self
-            reload.isEnabled = false
-            menu.addItem(reload)
         } else {
+            let runningCount = instances.filter { $0.state.isRunning }.count
+            let enginesItem = NSMenuItem(title: "Engines (\(runningCount) running)", action: nil, keyEquivalent: "")
+            enginesItem.isEnabled = true
+            let enginesMenu = NSMenu(title: "Engines")
             if instances.isEmpty {
-                menu.addItem(disabledItem("No engine instances"))
+                enginesMenu.addItem(disabledItem("No engine instances"))
             } else {
                 for instance in instances {
                     let instanceMetrics = instance.instanceId.flatMap { metrics[$0] }
-                    menu.addItem(disabledItem("\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))"))
-                    menu.addItem(disabledItem("Identity: \(MenuPresentation.identity(instance, instanceMetrics))"))
-                    menu.addItem(disabledItem("Uptime: \(MenuPresentation.uptime(instance, instanceMetrics))"))
-                    for line in MenuPresentation.metricsLines(instanceMetrics) {
-                        menu.addItem(disabledItem(line))
+                    enginesMenu.addItem(disabledItem("\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))"))
+                    enginesMenu.addItem(disabledItem("Identity: \(MenuPresentation.identity(instance, instanceMetrics))"))
+                    enginesMenu.addItem(disabledItem("Uptime: \(MenuPresentation.uptime(instance, instanceMetrics))"))
+                    for row in MetricChartPresentation.rows(instanceMetrics) {
+                        let chartItem = NSMenuItem(title: row.label, action: nil, keyEquivalent: "")
+                        chartItem.isEnabled = false
+                        chartItem.view = MetricChartView(
+                            frame: NSRect(x: 0, y: 0, width: 360, height: 54),
+                            row: row
+                        )
+                        enginesMenu.addItem(chartItem)
+                    }
+                    for line in MenuPresentation.metricsLines(instanceMetrics).filter({ !MetricChartPresentation.isResourceMetricLine($0) }) {
+                        enginesMenu.addItem(disabledItem(line))
                     }
                     if let id = instance.instanceId, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         let stop = NSMenuItem(title: "Stop \(id)", action: #selector(stopInstanceItem(_:)), keyEquivalent: "")
                         stop.target = self
                         stop.representedObject = id
-                        menu.addItem(stop)
+                        enginesMenu.addItem(stop)
                         let logs = NSMenuItem(title: "View Logs…", action: #selector(viewLogsItem(_:)), keyEquivalent: "")
                         logs.target = self
                         logs.representedObject = id
-                        menu.addItem(logs)
+                        enginesMenu.addItem(logs)
                     }
-                    menu.addItem(NSMenuItem.separator())
+                    enginesMenu.addItem(NSMenuItem.separator())
                 }
             }
+            enginesMenu.addItem(NSMenuItem.separator())
+            let stopAll = NSMenuItem(title: "Stop All Engines…", action: #selector(confirmStopAll), keyEquivalent: "")
+            stopAll.target = self
+            enginesMenu.addItem(stopAll)
+            enginesItem.submenu = enginesMenu
+            menu.addItem(enginesItem)
 
-            menu.addItem(disabledItem("Aliases"))
+            let aliasesItem = NSMenuItem(title: "Aliases", action: nil, keyEquivalent: "")
+            aliasesItem.isEnabled = true
+            let aliasesMenu = NSMenu(title: "Aliases")
             if aliases.isEmpty {
-                menu.addItem(disabledItem("No registered aliases"))
+                aliasesMenu.addItem(disabledItem("No registered aliases"))
             } else {
                 for alias in aliases {
                     if alias.status == "ok" {
                         let start = NSMenuItem(title: "Start \(alias.name)", action: #selector(startAliasItem(_:)), keyEquivalent: "")
                         start.target = self
                         start.representedObject = alias
-                        menu.addItem(start)
+                        aliasesMenu.addItem(start)
                     } else {
-                        menu.addItem(disabledItem("\(alias.name) — unavailable"))
+                        aliasesMenu.addItem(disabledItem("\(alias.name) — unavailable"))
                     }
                 }
             }
-            menu.addItem(NSMenuItem.separator())
-            let stopAll = NSMenuItem(title: "Stop All Engines…", action: #selector(confirmStopAll), keyEquivalent: "")
-            stopAll.target = self
-            menu.addItem(stopAll)
-            menu.addItem(NSMenuItem.separator())
+            aliasesMenu.addItem(NSMenuItem.separator())
             let reload = NSMenuItem(title: "Reload Aliases", action: #selector(reloadAliasesItem), keyEquivalent: "")
             reload.target = self
-            menu.addItem(reload)
+            aliasesMenu.addItem(reload)
+            aliasesItem.submenu = aliasesMenu
+            menu.addItem(aliasesItem)
         }
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: "")
         settings.target = self
@@ -500,6 +685,17 @@ public final class MenuBarController: NSObject {
         let quit = NSMenuItem(title: "Quit Spinloop Desktop", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
+    }
+
+    public func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+    }
+
+    public func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+        DispatchQueue.main.async { [weak self] in
+            self?.requestMenuUpdate()
+        }
     }
 
     private func disabledItem(_ title: String) -> NSMenuItem {
@@ -584,12 +780,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        controller.stopPolling()
         guard controller.daemonProcessController.state != .idle, shutdownTask == nil else {
             return shutdownTask == nil ? .terminateNow : .terminateLater
         }
         shutdownTask = Task { @MainActor in
             do {
-                try await controller.daemonProcessController.shutdown()
+                try await controller.shutdown()
             } catch {
                 // The process controller retains ownership if cleanup fails;
                 // do not issue an engine stop-all request during app shutdown.

@@ -14,16 +14,19 @@ public final class LogWindowController: NSObject {
 
     private var client: any DaemonClient
     private let openWindow: ((NSWindow) -> Void)?
+    private let windowPresentation: WindowPresentation
     private var textView: NSTextView?
     private var loadTask: Task<Void, Never>?
     private var generation = 0
 
     public init(
         client: any DaemonClient,
-        openWindow: ((NSWindow) -> Void)? = nil
+        openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil
     ) {
         self.client = client
         self.openWindow = openWindow
+        self.windowPresentation = windowPresentation ?? WindowPresentation()
         super.init()
     }
 
@@ -99,7 +102,7 @@ public final class LogWindowController: NSObject {
             if let openWindow {
                 openWindow(window)
             } else {
-                window.makeKeyAndOrderFront(nil)
+                windowPresentation.present(window)
             }
         }
     }

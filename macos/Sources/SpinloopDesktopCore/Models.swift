@@ -251,6 +251,58 @@ public struct MemoryStat: Codable, Equatable, Sendable {
     }
 }
 
+public struct HistoryGPU: Codable, Equatable, Sendable {
+    public var index: Int
+    public var utilization: Int
+    public var memoryPercent: Double?
+
+    public init(index: Int, utilization: Int, memoryPercent: Double? = nil) {
+        self.index = index
+        self.utilization = utilization
+        self.memoryPercent = memoryPercent
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case index = "i"
+        case utilization = "u"
+        case memoryPercent = "m"
+    }
+}
+
+public struct HistorySample: Codable, Equatable, Sendable {
+    public var time: Int64
+    public var cpu: Double?
+    public var memoryPercent: Double?
+    public var speed: Double?
+    public var prompt: Double?
+    public var gpus: [HistoryGPU]?
+
+    public init(
+        time: Int64,
+        cpu: Double? = nil,
+        memoryPercent: Double? = nil,
+        speed: Double? = nil,
+        prompt: Double? = nil,
+        gpus: [HistoryGPU]? = nil
+    ) {
+        self.time = time
+        self.cpu = cpu
+        self.memoryPercent = memoryPercent
+        self.speed = speed
+        self.prompt = prompt
+        self.gpus = gpus
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case time = "t"
+        case cpu = "c"
+        case memoryPercent = "m"
+        case speed = "s"
+        case prompt = "p"
+        case gpus = "g"
+    }
+}
+
 /// Metrics are optional by contract. In particular, an omitted counter is not
 /// a zero counter.
 public struct EngineMetrics: Codable, Equatable, Sendable {
@@ -272,6 +324,7 @@ public struct EngineMetrics: Codable, Equatable, Sendable {
     public var idleSeconds: Int?
     public var ready: String?
     public var instanceId: String?
+    public var history: [HistorySample]?
 
     public init(
         state: EngineState? = nil,
@@ -291,7 +344,8 @@ public struct EngineMetrics: Codable, Equatable, Sendable {
         lastActiveAt: String? = nil,
         idleSeconds: Int? = nil,
         ready: String? = nil,
-        instanceId: String? = nil
+        instanceId: String? = nil,
+        history: [HistorySample]? = nil
     ) {
         self.state = state
         self.runner = runner
@@ -311,6 +365,7 @@ public struct EngineMetrics: Codable, Equatable, Sendable {
         self.idleSeconds = idleSeconds
         self.ready = ready
         self.instanceId = instanceId
+        self.history = history
     }
 }
 

@@ -317,3 +317,77 @@ When the configured daemon is connected and available, the About screen SHALL ob
 #### Scenario: Ping response has no version
 - **WHEN** the daemon ping succeeds but its response contains no usable version
 - **THEN** the screen marks the daemon version unavailable rather than inventing a value
+
+### Requirement: Connected menu groups engine and alias controls
+When a ping-verified daemon connection is active, the top-level menu SHALL contain an **Engines (N running)** submenu and an **Aliases** submenu. **Stop All Engines…** SHALL be in the engine submenu and **Reload Aliases** SHALL be in the alias submenu. While disconnected, these daemon submenus and their commands SHALL NOT be shown.
+
+#### Scenario: Connected commands are grouped
+- **WHEN** the daemon is connected and has aliases and engine instances
+- **THEN** aliases and engines are in their respective submenus, with stop-all under Engines and reload under Aliases
+
+#### Scenario: Disconnected submenus are hidden
+- **WHEN** no successful ping establishes a daemon connection
+- **THEN** neither daemon submenu nor its commands are shown, while local lifecycle, Settings, and Quit remain available
+
+### Requirement: Engine submenu reports running count
+The top-level engine submenu title SHALL report the number of engine instances whose daemon state is `running`; instances in other states SHALL NOT be counted.
+
+#### Scenario: Running and stopped instances are counted differently
+- **WHEN** the daemon reports two running instances and one stopped instance
+- **THEN** the top-level title is **Engines (2 running)**
+
+#### Scenario: No running instances are explicit
+- **WHEN** the connected daemon has no running instances
+- **THEN** the top-level title is **Engines (0 running)** and the submenu shows the empty or non-running engine state
+
+### Requirement: Connection establishment precedes daemon data operations
+Apart from the connection-establishment ping, the app SHALL NOT request aliases, instances, metrics, logs, or control operations until a successful authenticated ping. An expected initial disconnected state SHALL be presented as neutral connection status rather than an immediate error.
+
+#### Scenario: Launch before a connection is established
+- **WHEN** the app launches before a daemon connection is available
+- **THEN** it does not request aliases, instances, metrics, logs, or controls and does not display an immediate connection error
+
+#### Scenario: Connection recovery refreshes data
+- **WHEN** a later ping succeeds
+- **THEN** the app refreshes aliases and engine data and enables the connected submenus
+
+### Requirement: Engine submenu presents inline metrics charts
+For each engine, the submenu SHALL present current available gauges and, when daemon history is present, inline sparklines for CPU, memory, GPU, generation speed, and prompt progress. Missing current values or samples SHALL be shown as unavailable or gaps, never zero; retained history SHALL remain available for stopped engines when supplied.
+
+#### Scenario: Current values and retained history are shown
+- **WHEN** metrics contain current figures and retained history
+- **THEN** the engine entry shows the current gauges and inline sparklines for each available series
+
+#### Scenario: Missing metrics do not become zero
+- **WHEN** a current figure or history sample is absent
+- **THEN** the interface marks it unavailable or leaves a gap rather than plotting zero
+
+#### Scenario: Stopped engine retains its history
+- **WHEN** a stopped engine has no current resource figures but supplies retained history
+- **THEN** the retained sparklines remain visible without inventing current values
+
+### Requirement: Stable menu during daemon polling
+The application SHALL continue polling the daemon, but a poll that produces no change in menu-presentable state SHALL NOT remove, replace, or rebuild the existing menu items or submenus. A periodic refresh SHALL NOT destroy an open top-level menu or submenu; if the visible state has changed while it is open, the application SHALL defer rebuilding until the menu closes and then render the latest state.
+
+#### Scenario: Unchanged poll preserves menu identity
+- **WHEN** a successful poll returns the same aliases, instances, metrics, connection state, and visible messages as the previous render
+- **THEN** the existing menu item and submenu instances are retained and no redundant menu reconstruction occurs
+
+#### Scenario: Changed metrics do not close an open submenu
+- **WHEN** new metrics arrive while an engine or alias submenu is open
+- **THEN** the open submenu remains intact and the changed presentation is applied after the menu closes
+
+#### Scenario: Closed menu renders changed state
+- **WHEN** daemon data changes while no menu is open
+- **THEN** the menu is rebuilt once with the latest state
+
+### Requirement: Native windows activate and come forward
+When the user opens Settings, Logs, or another native window from the menu, the application SHALL activate itself and order the requested window in front and make it key, even when another application or window was active. Reopening an existing window SHALL bring that same window forward rather than create a duplicate.
+
+#### Scenario: Accessory app is not active
+- **WHEN** the menu-bar accessory application is not the active application
+- **THEN** it is activated before the requested window is ordered front and made key
+
+#### Scenario: Existing window is reopened
+- **WHEN** Settings or Logs is opened again while its window already exists
+- **THEN** the same window is activated, ordered front, and made key without a duplicate window being created
