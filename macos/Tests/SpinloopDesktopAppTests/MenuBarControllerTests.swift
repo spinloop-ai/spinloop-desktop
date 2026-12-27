@@ -4,9 +4,20 @@ import Testing
 @testable import SpinloopDesktopApp
 @testable import SpinloopDesktopCore
 
+private func allMenuItems(_ menu: NSMenu) -> [NSMenuItem] {
+    menu.items.flatMap { item in
+        var result = [item]
+        if let submenu = item.submenu {
+            result.append(contentsOf: allMenuItems(submenu))
+        }
+        return result
+    }
+}
+
 private final class ControllerTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [URLRequest] = []
+    var pingError: Error?
 
     var requests: [URLRequest] {
         lock.lock()
@@ -25,6 +36,7 @@ private final class ControllerTransport: HTTPTransport, @unchecked Sendable {
         let body: String
         switch request.url?.path {
         case "/v1/ping":
+            if let pingError { throw pingError }
             body = #"{"status":"ok","version":"1.68.0"}"#
         case "/v1/aliases":
             body = #"{"aliases":[]}"#
@@ -55,6 +67,7 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     var aliasListError: Error?
     var listError: Error?
     var metricsError: Error?
+    var metricsResponse = EngineMetrics()
     var listDelayNanoseconds: UInt64 = 0
     var aliasStartError: Error?
     var aliasStartResponse = AliasStartResponse(instanceId: "new-instance", state: .running)
@@ -131,7 +144,7 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
 
     func metrics(instanceId: String) async throws -> EngineMetrics {
         if let metricsError { throw metricsError }
-        return EngineMetrics()
+        return metricsResponse
     }
 
     func logs(instanceId: String) async throws -> LogsResponse {
@@ -277,7 +290,7 @@ struct MenuBarControllerTests {
         await controller.startSpinloop().value
 
         #expect(lifecycle.startConnections.count == 1)
-        #expect(controller.connection?.endpoint == .unix(socketPath: socketPath))
+        #expect(controller.connection?.endpoint == connection.endpoint)
         #expect(defaults.string(forKey: AppSettings.daemonURLKey) == "")
         #expect(client.stopRequests.isEmpty)
 
@@ -304,18 +317,189 @@ struct MenuBarControllerTests {
             daemonProcessController: lifecycle
         )
         await controller.refresh().value
-        let start = try #require(controller.menu.items.first { $0.title == "Start Spinloop" })
-        let stop = try #require(controller.menu.items.first { $0.title == "Stop Spinloop" })
+        let start = try #require(allMenuItems(controller.menu).first { $0.title == "Start Spinloop" })
+        let stop = try #require(allMenuItems(controller.menu).first { $0.title == "Stop Spinloop" })
         #expect(start.isEnabled)
         #expect(!stop.isEnabled)
 
         lifecycle.state = .running
         await controller.refresh().value
-        let runningStart = try #require(controller.menu.items.first { $0.title == "Start Spinloop" })
-        let runningStop = try #require(controller.menu.items.first { $0.title == "Stop Spinloop" })
+        let runningStart = try #require(allMenuItems(controller.menu).first { $0.title == "Start Spinloop" })
+        let runningStop = try #require(allMenuItems(controller.menu).first { $0.title == "Stop Spinloop" })
         #expect(!runningStart.isEnabled)
         #expect(runningStop.isEnabled)
-        #expect(controller.menu.items.contains { $0.title == "Daemon: running" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Daemon: running" })
+    }
+
+    @Test func testLaunchStartsOwnedDaemonWhenUDSSocketIsAbsent() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let socketPath = directory.appendingPathComponent("daemon.sock").path
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: directory.path,
+            cliPath: "/bin/echo",
+            socketPath: socketPath,
+            endpoint: .unix(socketPath: socketPath)
+        )
+        let lifecycle = FakeDaemonProcessController()
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: [:],
+            daemonTransport: transport,
+            connection: connection,
+            daemonProcessController: lifecycle
+        )
+        defer { controller.stopPolling() }
+
+        await controller.start().value
+        await controller.refresh().value
+
+        #expect(lifecycle.startConnections.count == 1)
+        #expect(lifecycle.state == .running)
+        #expect(controller.isDaemonConnected)
+        #expect(transport.requests.map { $0.url?.path }.contains { $0 == "/v1/ping" })
+    }
+
+    @Test func testLaunchUsesExistingUDSWithoutTakingOwnership() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let socketPath = directory.appendingPathComponent("daemon.sock").path
+        #expect(FileManager.default.createFile(atPath: socketPath, contents: Data("existing".utf8)))
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: directory.path,
+            cliPath: "/bin/echo",
+            socketPath: socketPath,
+            endpoint: .unix(socketPath: socketPath)
+        )
+        let lifecycle = FakeDaemonProcessController()
+        let transport = ControllerTransport()
+        let controller = MenuBarController(
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: [:],
+            daemonTransport: transport,
+            connection: connection,
+            daemonProcessController: lifecycle
+        )
+        defer { controller.stopPolling() }
+
+        await controller.start().value
+        await controller.refresh().value
+
+        #expect(lifecycle.startConnections.isEmpty)
+        #expect(controller.isDaemonConnected)
+        #expect(controller.connection?.endpoint == connection.endpoint)
+    }
+
+    @Test func testExplicitHTTPURLsDisableLocalLifecycleWithoutFallback() async throws {
+        for address in ["https://daemon.example.com", "http://127.0.0.1:4242"] {
+            let socketPath = "/tmp/spinloop-test/\(UUID().uuidString)/daemon.sock"
+            let connection = ResolvedDaemonConnection(
+                configurationDirectory: "/tmp/spinloop-test",
+                cliPath: "/bin/echo",
+                socketPath: socketPath,
+                endpoint: .http(baseURL: URL(string: address)!)
+            )
+            let lifecycle = FakeDaemonProcessController()
+            let transport = ControllerTransport()
+            let controller = MenuBarController(
+                defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+                environment: [:],
+                daemonTransport: transport,
+                connection: connection,
+                daemonProcessController: lifecycle
+            )
+            await controller.start().value
+            await controller.refresh().value
+
+            let start = try #require(allMenuItems(controller.menu).first { $0.title == "Start Spinloop" })
+            let stop = try #require(allMenuItems(controller.menu).first { $0.title == "Stop Spinloop" })
+            #expect(!start.isEnabled)
+            #expect(!stop.isEnabled)
+            await controller.startSpinloop().value
+            await controller.stopSpinloop(confirmed: true).value
+            #expect(lifecycle.startConnections.isEmpty)
+            #expect(lifecycle.stopConfirmations.isEmpty)
+            controller.stopPolling()
+        }
+    }
+
+    @Test func testUnavailableExistingSocketIsQuietAndDoesNotRequestData() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let socketPath = directory.appendingPathComponent("daemon.sock").path
+        #expect(FileManager.default.createFile(atPath: socketPath, contents: Data("stale".utf8)))
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: directory.path,
+            cliPath: "/bin/echo",
+            socketPath: socketPath,
+            endpoint: .unix(socketPath: socketPath)
+        )
+        let lifecycle = FakeDaemonProcessController()
+        let transport = ControllerTransport()
+        transport.pingError = DaemonClientError.transportFailure
+        let controller = MenuBarController(
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: [:],
+            daemonTransport: transport,
+            connection: connection,
+            daemonProcessController: lifecycle
+        )
+        defer { controller.stopPolling() }
+
+        await controller.start().value
+        await controller.refresh().value
+
+        #expect(lifecycle.startConnections.isEmpty)
+        #expect(controller.errorMessage == nil)
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Not connected to a daemon" })
+        #expect(transport.requests.contains { $0.url?.path == "/v1/ping" })
+        #expect(transport.requests.allSatisfy { $0.url?.path == "/v1/ping" })
+    }
+
+    @Test func testShutdownDoesNotSignalExternalDaemonAndStopsOwnedChild() async throws {
+        let lifecycle = FakeDaemonProcessController()
+        let transport = ControllerTransport()
+        let remoteConnection = ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/spinloop-test",
+            cliPath: "/bin/echo",
+            socketPath: "/tmp/spinloop-test/daemon.sock",
+            endpoint: .http(baseURL: URL(string: "https://daemon.example.com")!)
+        )
+        let remoteController = MenuBarController(
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: [:],
+            daemonTransport: transport,
+            connection: remoteConnection,
+            daemonProcessController: lifecycle
+        )
+        try await remoteController.shutdown()
+        #expect(lifecycle.shutdownCount == 0)
+
+        let socketPath = "/tmp/spinloop-test/daemon.sock"
+        let localConnection = ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/spinloop-test",
+            cliPath: "/bin/echo",
+            socketPath: socketPath,
+            endpoint: .unix(socketPath: socketPath)
+        )
+        let localController = MenuBarController(
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: [:],
+            daemonTransport: transport,
+            connection: localConnection,
+            daemonProcessController: lifecycle
+        )
+        try await localController.shutdown()
+        #expect(lifecycle.shutdownCount == 0)
+
+        lifecycle.state = .running
+        try await localController.shutdown()
+        #expect(lifecycle.shutdownCount == 1)
+        #expect(lifecycle.state == .idle)
     }
 
     @Test func testSettingsWindowAppliesConnectionAndReplacesConfigPanel() async throws {
@@ -328,8 +512,8 @@ struct MenuBarControllerTests {
             settingsWindowOpener: { _ in }
         )
         await controller.refresh().value
-        #expect(controller.menu.items.contains { $0.title == "Settings…" })
-        #expect(!controller.menu.items.contains { $0.title == "Choose Config Directory…" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Settings…" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Choose Config Directory…" })
         let settings = try #require(controller.settingsWindowController)
         settings.show()
         settings.cliPathField?.stringValue = "/bin/echo"
@@ -427,13 +611,13 @@ struct MenuBarControllerTests {
         let (controller, _, _) = makeController(client: client)
         await controller.refresh().value
         #expect(!controller.stale)
-        #expect(controller.menu.items.contains { $0.title == "Identity: Unavailable" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Identity: Unavailable" })
         client.metricsError = DaemonClientError.httpStatus(500, "unavailable")
         await controller.refresh().value
         #expect(controller.isDaemonConnected)
         #expect(controller.stale)
         #expect(controller.instances.count == 1)
-        #expect(controller.menu.items.contains { $0.title == "Stale data — last refresh failed" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Stale data — last refresh failed" })
     }
 
     @Test func testDaemonErrorDetailsDoNotReachLocalizedMenuError() async {
@@ -443,7 +627,7 @@ struct MenuBarControllerTests {
         let (controller, _, _) = makeController(client: client)
         await controller.refresh().value
         #expect(controller.errorMessage?.contains(secret) != true)
-        #expect(!controller.menu.items.contains { $0.title.contains(secret) })
+        #expect(!allMenuItems(controller.menu).contains { $0.title.contains(secret) })
         #expect(controller.errorMessage?.contains("HTTP 500") == true)
     }
 
@@ -538,7 +722,7 @@ struct MenuBarControllerTests {
         await controller.refresh().value
 
         for id in ["running", "stopped", "crashed"] {
-            let item = controller.menu.items.first {
+            let item = allMenuItems(controller.menu).first {
                 $0.title == "View Logs…" && ($0.representedObject as? String) == id
             }
             #expect(item?.isEnabled == true)
@@ -551,7 +735,7 @@ struct MenuBarControllerTests {
         let (controller, _, _) = makeController(client: client)
         await controller.refresh().value
 
-        #expect(!controller.menu.items.contains { $0.title == "View Logs…" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "View Logs…" })
     }
 
     @Test func testViewLogsMenuItemOpensWindow() async throws {
@@ -561,7 +745,7 @@ struct MenuBarControllerTests {
         let logController = LogWindowController(client: client, openWindow: { _ in })
         let (controller, _, _) = makeController(client: client, logWindowController: logController)
         await controller.refresh().value
-        let item = try #require(controller.menu.items.first {
+        let item = try #require(allMenuItems(controller.menu).first {
             $0.title == "View Logs…" && ($0.representedObject as? String) == "engine-1"
         })
         let action = try #require(item.action)
@@ -582,8 +766,8 @@ struct MenuBarControllerTests {
         client.instances = [EngineInstance(instanceId: nil, state: .running)]
         let (controller, _, _) = makeController(client: client)
         await controller.refresh().value
-        #expect(!controller.menu.items.contains { $0.title.hasPrefix("Stop ") && $0.title != "Stop All Engines…" && $0.title != "Stop Spinloop" })
-        #expect(controller.menu.items.contains { $0.title.hasPrefix("Unavailable") })
+        #expect(!allMenuItems(controller.menu).contains { $0.title.hasPrefix("Stop ") && $0.title != "Stop All Engines…" && $0.title != "Stop Spinloop" })
+        #expect(allMenuItems(controller.menu).contains { $0.title.hasPrefix("Unavailable") })
     }
 
     @Test func testDaemonAliasesBecomeMenuControlsWithoutLocalConfig() async throws {
@@ -598,12 +782,12 @@ struct MenuBarControllerTests {
         await controller.refresh().value
 
         #expect(controller.aliases.map(\.name) == ["zeta", "alpha", "broken"])
-        #expect(controller.menu.items.contains { $0.title == "Start zeta" })
-        #expect(controller.menu.items.contains { $0.title == "Start alpha" })
-        #expect(controller.menu.items.contains { $0.title == "broken — unavailable" })
-        #expect(!controller.menu.items.contains { $0.title == "Start broken" })
-        #expect(!controller.menu.items.contains { $0.title == "Start local-only" })
-        #expect(!controller.menu.items.contains { $0.title == "Choose Spinloop CLI…" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Start zeta" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Start alpha" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "broken — unavailable" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Start broken" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Start local-only" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Choose Spinloop CLI…" })
     }
 
     @Test func testEmptyAliasStateIsRendered() async {
@@ -611,10 +795,10 @@ struct MenuBarControllerTests {
         let (controller, _, _) = makeController(client: client)
         await controller.refresh().value
         #expect(controller.aliases.isEmpty)
-        #expect(controller.menu.items.contains { $0.title == "No registered aliases" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "No registered aliases" })
     }
 
-    @Test func testDisconnectedMenuHidesDaemonActionsAndRecovers() async {
+    @Test func testDisconnectedMenuHidesDaemonActionsAndRecovers() async throws {
         let client = FakeDaemonClient()
         client.pingError = DaemonClientError.transportFailure
         client.instances = [EngineInstance(instanceId: "one", state: .running)]
@@ -623,24 +807,90 @@ struct MenuBarControllerTests {
         await controller.refresh().value
 
         #expect(!controller.isDaemonConnected)
-        #expect(!controller.menu.items.contains { $0.title == "Aliases" })
-        #expect(!controller.menu.items.contains { $0.title == "Stop All Engines…" })
-        #expect(!controller.menu.items.contains { $0.title == "Start registered" })
-        #expect(!controller.menu.items.contains { $0.title == "View Logs…" })
-        #expect(controller.menu.items.contains { $0.title == "Not connected to a daemon" })
-        #expect(controller.menu.items.contains { $0.title == "Settings…" })
-        #expect(controller.menu.items.contains { $0.title == "Quit Spinloop Desktop" })
-        #expect(controller.menu.items.contains { $0.title == "Start Spinloop" })
-        #expect(controller.menu.items.contains { $0.title == "Stop Spinloop" })
-        #expect(controller.menu.items.first { $0.title == "Reload Aliases" }?.isEnabled == false)
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Aliases" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Stop All Engines…" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Start registered" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "View Logs…" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Not connected to a daemon" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Settings…" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Quit Spinloop Desktop" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Start Spinloop" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Stop Spinloop" })
+        #expect(allMenuItems(controller.menu).first { $0.title == "Reload Aliases" } == nil)
+        #expect(!allMenuItems(controller.menu).contains { $0.title.hasPrefix("Engines (") })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Aliases" })
 
         client.pingError = nil
         await controller.refresh().value
         #expect(controller.isDaemonConnected)
         #expect(controller.daemonVersion == "1.68.0")
-        #expect(controller.menu.items.contains { $0.title == "Start registered" })
-        #expect(controller.menu.items.contains { $0.title == "Stop All Engines…" })
-        #expect(controller.menu.items.contains { $0.title == "View Logs…" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Start registered" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Stop All Engines…" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "View Logs…" })
+        let enginesItem = try #require(controller.menu.items.first { $0.title == "Engines (1 running)" })
+        let aliasesItem = try #require(controller.menu.items.first { $0.title == "Aliases" })
+        #expect(enginesItem.submenu?.items.contains { $0.title == "Stop All Engines…" } == true)
+        #expect(aliasesItem.submenu?.items.contains { $0.title == "Reload Aliases" } == true)
+        #expect(!controller.menu.items.contains { $0.title == "Stop All Engines…" })
+        #expect(!controller.menu.items.contains { $0.title == "Reload Aliases" })
+    }
+
+    @Test func testDisconnectedActionsDoNotSendDaemonRequests() async {
+        let client = FakeDaemonClient()
+        client.pingError = DaemonClientError.transportFailure
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.aliases = [Alias(name: "registered")]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        await controller.startAlias(Alias(name: "registered")).value
+        await controller.stopAll(confirmed: true).value
+        await controller.stopInstance("one").value
+        await controller.showLogs("one").value
+
+        #expect(client.listCount == 0)
+        #expect(client.aliasStartNames.isEmpty)
+        #expect(client.stopRequests.isEmpty)
+        #expect(client.logRequests.isEmpty)
+        #expect(controller.errorMessage == nil)
+    }
+
+    @Test func testConnectedMenuUsesSubmenusAndRunningCount() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "running", state: .running),
+            EngineInstance(instanceId: "stopped", state: .stopped),
+            EngineInstance(instanceId: "crashed", state: .crashed)
+        ]
+        client.aliases = [Alias(name: "registered")]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        let enginesItem = try #require(controller.menu.items.first { $0.title == "Engines (1 running)" })
+        let aliasesItem = try #require(controller.menu.items.first { $0.title == "Aliases" })
+        #expect(enginesItem.submenu?.items.contains { $0.title == "Stop All Engines…" } == true)
+        #expect(aliasesItem.submenu?.items.contains { $0.title == "Reload Aliases" } == true)
+        #expect(!controller.menu.items.contains { $0.title == "Stop All Engines…" })
+        #expect(!controller.menu.items.contains { $0.title == "Reload Aliases" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Start registered" })
+    }
+
+    @Test func testEngineSubmenuContainsInlineChartViews() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(
+            cpu: CpuStat(utilization: 25),
+            speed: 12.5,
+            history: [HistorySample(time: 1, cpu: 10), HistorySample(time: 2, cpu: 20)]
+        )
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        let enginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let chartViews = enginesItem.submenu?.items.compactMap { $0.view as? MetricChartView } ?? []
+        #expect(chartViews.count >= 5)
+        #expect(chartViews.contains { $0.row.label == "CPU" && $0.row.samples.count == 2 })
+        #expect(chartViews.contains { $0.row.label == "Speed" })
     }
 
     @Test func testAliasStartUsesOnlyAliasNameAndSurfacesSanitisedFailure() async throws {
@@ -651,7 +901,7 @@ struct MenuBarControllerTests {
         await controller.startAlias(alias).value
         #expect(client.aliasStartNames == ["registered"])
         #expect(controller.lastStartedInstanceID == "new-instance")
-        #expect(controller.menu.items.contains { $0.title == "Started instance: new-instance" })
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Started instance: new-instance" })
 
         client.aliasStartError = DaemonClientError.httpStatus(500, "start failed with source-secret")
         await controller.startAlias(alias).value
