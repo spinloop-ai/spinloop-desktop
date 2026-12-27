@@ -186,6 +186,54 @@ struct DaemonClientTests {
         #expect(error?.localizedDescription.contains(secret) != true)
     }
 
+    @Test func testPingUsesExactRouteAndDecodesVersion() async throws {
+        let transport = FakeTransport { request in
+            self.response(request, body: #"{"status":"ok","version":"1.2.3"}"#)
+        }
+        let client = URLSessionDaemonClient(
+            baseURL: URL(string: "http://127.0.0.1:4242")!,
+            token: "daemon-secret",
+            transport: transport
+        )
+
+        let response = try await client.ping()
+
+        #expect(response.status == "ok")
+        #expect(response.version == "1.2.3")
+        let request = try #require(transport.requests.first)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/ping")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer daemon-secret")
+        #expect(request.httpBody == nil)
+    }
+
+    @Test func testPingRejectsUnusableResponses() async throws {
+        for body in [
+            #"{"status":"error","version":"1.2.3"}"#,
+            #"{"status":"ok"}"#,
+            #"{"status":"ok","version":" "}"#
+        ] {
+            let transport = FakeTransport { request in self.response(request, body: body) }
+            let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, transport: transport)
+            _ = await #expect(throws: DaemonClientError.invalidResponse(""), performing: {
+                _ = try await client.ping()
+            })
+            #expect(transport.requests.count == 1)
+        }
+    }
+
+    @Test func testPingWithholdsFailureDetails() async throws {
+        let secret = "ping-response-secret"
+        let transport = FakeTransport { request in
+            self.response(request, status: 500, body: "{\"error\":\"\(secret)\"}")
+        }
+        let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, transport: transport)
+        let error = await #expect(throws: DaemonClientError.httpStatus(500, ""), performing: {
+            _ = try await client.ping()
+        })
+        #expect(error?.localizedDescription.contains(secret) != true)
+    }
+
     @Test func testStopSendsExplicitBodyAndRejectsInvalidDecodedRequest() async throws {
         let transport = FakeTransport { request in self.response(request, body: "{}") }
         let client = URLSessionDaemonClient(baseURL: URL(string: "http://127.0.0.1:4242")!, transport: transport)
@@ -461,6 +509,9 @@ struct DaemonClientTests {
 
         _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.listInstances()
+        })
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
+            _ = try await client.ping()
         })
         _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.status(instanceId: "one")

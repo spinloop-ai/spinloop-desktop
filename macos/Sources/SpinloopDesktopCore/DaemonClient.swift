@@ -174,7 +174,8 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
 
     public func ping() async throws -> PingResponse {
         let response: PingResponse = try await send(.get, path: "/v1/ping")
-        guard response.status == "ok" else {
+        guard response.status == "ok",
+              !response.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DaemonClientError.invalidResponse("")
         }
         return response
