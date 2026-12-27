@@ -326,17 +326,28 @@ struct MenuBarControllerTests {
         )
         await controller.refresh().value
         let start = try #require(allMenuItems(controller.menu).first { $0.title == "Start Spinloop" })
-        let stop = try #require(allMenuItems(controller.menu).first { $0.title == "Stop Spinloop" })
         #expect(start.isEnabled)
-        #expect(!stop.isEnabled)
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Stop Spinloop" })
 
         lifecycle.state = .running
         await controller.refresh().value
-        let runningStart = try #require(allMenuItems(controller.menu).first { $0.title == "Start Spinloop" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Start Spinloop" })
         let runningStop = try #require(allMenuItems(controller.menu).first { $0.title == "Stop Spinloop" })
-        #expect(!runningStart.isEnabled)
         #expect(runningStop.isEnabled)
         #expect(allMenuItems(controller.menu).contains { $0.title == "Daemon: running" })
+
+        lifecycle.state = .stopping
+        await controller.refresh().value
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Start Spinloop" })
+        let stoppingStop = try #require(allMenuItems(controller.menu).first { $0.title == "Stop Spinloop" })
+        #expect(!stoppingStop.isEnabled)
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Daemon: stopping" })
+
+        lifecycle.state = .starting
+        await controller.refresh().value
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Start Spinloop" })
+        let startingStop = try #require(allMenuItems(controller.menu).first { $0.title == "Stop Spinloop" })
+        #expect(startingStop.isEnabled)
     }
 
     @Test func testLaunchStartsOwnedDaemonWhenUDSSocketIsAbsent() async throws {
@@ -823,7 +834,7 @@ struct MenuBarControllerTests {
         #expect(allMenuItems(controller.menu).contains { $0.title == "Settings…" })
         #expect(allMenuItems(controller.menu).contains { $0.title == "Quit Spinloop Desktop" })
         #expect(allMenuItems(controller.menu).contains { $0.title == "Start Spinloop" })
-        #expect(allMenuItems(controller.menu).contains { $0.title == "Stop Spinloop" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Stop Spinloop" })
         #expect(allMenuItems(controller.menu).first { $0.title == "Reload Aliases" } == nil)
         #expect(!allMenuItems(controller.menu).contains { $0.title.hasPrefix("Engines (") })
         #expect(!allMenuItems(controller.menu).contains { $0.title == "Aliases" })
