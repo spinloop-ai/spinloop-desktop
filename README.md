@@ -8,7 +8,7 @@ Spinloop engines are controlled from the terminal today. Spinloop Desktop puts t
 
 - **At-a-glance status** — see which engines are running, with live CPU, memory, GPU, generation-speed, and prompt gauges, plus sparklines when history is available.
 - **Start and stop from the menu bar** — launch engines from your existing Spinloop aliases, stop individual instances, or stop all engines behind a confirmation.
-- **Logs on demand** — view the recent log tail for any instance in a native window.
+- **Logs on demand** — view the recent log tail for any instance in a native window, or follow logs live as new output arrives.
 - **Safe with your setup** — connects to your existing Spinloop daemon over a local socket or HTTP(S). It starts its own daemon only when none is running and never stops daemons or engines it doesn't own. Aliases, credentials, and configuration stay on the daemon.
 
 Missing values are shown as unavailable and outdated data is labelled stale, never passed off as current.

@@ -101,6 +101,7 @@ public protocol DaemonClient: Sendable {
     func status(instanceId: String) async throws -> EngineInstance
     func metrics(instanceId: String) async throws -> EngineMetrics
     func logs(instanceId: String) async throws -> LogsResponse
+    func logs(instanceId: String, offset: Int64) async throws -> LogsResponse
     func start(_ request: StartRequest) async throws -> StartResponse
     func aliasMetadata(alias: String) async throws -> AliasMetadataResponse
     func startAlias(alias: String) async throws -> AliasStartResponse
@@ -127,6 +128,10 @@ public extension DaemonClient {
     }
 
     func logs(instanceId: String) async throws -> LogsResponse {
+        throw DaemonClientError.logsOperationUnsupported
+    }
+
+    func logs(instanceId: String, offset: Int64) async throws -> LogsResponse {
         throw DaemonClientError.logsOperationUnsupported
     }
 }
@@ -209,6 +214,16 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         return try await send(.get, path: "/v1/engines/\(Self.escape(id))/logs")
     }
 
+    public func logs(instanceId: String, offset: Int64) async throws -> LogsResponse {
+        let id = try Self.validInstanceID(instanceId)
+        guard offset >= 0 else { throw DaemonClientError.invalidResponse("") }
+        return try await send(
+            .get,
+            path: "/v1/engines/\(Self.escape(id))/logs",
+            queryItems: [URLQueryItem(name: "offset", value: String(offset))]
+        )
+    }
+
     public func start(_ request: StartRequest) async throws -> StartResponse {
         guard !request.runner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DaemonClientError.invalidResponse("start requires a deploy config with a runner")
@@ -262,8 +277,13 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         case post
     }
 
-    private func send<T: Decodable>(_ method: Method, path: String, body: Data? = nil) async throws -> T {
-        let request = try await makeRequest(method, path: path, body: body)
+    private func send<T: Decodable>(
+        _ method: Method,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil
+    ) async throws -> T {
+        let request = try await makeRequest(method, path: path, queryItems: queryItems, body: body)
         return try await send(request)
     }
 
@@ -288,7 +308,12 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         return try await makeRequest(method, path: path, body: body)
     }
 
-    private func makeRequest(_ method: Method, path: String, body: Data? = nil) async throws -> URLRequest {
+    private func makeRequest(
+        _ method: Method,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil
+    ) async throws -> URLRequest {
         // Every operation, not just alias start, must pass this check before
         // resolving a token or invoking the transport. Remote plain HTTP must
         // never disclose a bearer token or an explicit engine credential.
@@ -301,6 +326,9 @@ public final class URLSessionDaemonClient: DaemonClient, @unchecked Sendable {
         }
         let basePath = components.percentEncodedPath
         components.percentEncodedPath = (basePath.hasSuffix("/") ? String(basePath.dropLast()) : basePath) + path
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
         guard let url = components.url else {
             throw DaemonClientError.invalidURL("")
         }
