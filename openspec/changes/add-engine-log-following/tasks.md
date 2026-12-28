@@ -17,7 +17,7 @@
 ## 3. Integration verification
 
 - [x] 3.1 Run the complete Swift test suite and `npx openspec validate --all --strict`; verify all tests and specification validation pass.
-- [ ] 3.2 Rerun the complete Swift test suite and strict OpenSpec validation, and refresh the PR evidence; verify all checks pass and the capture shows the checked checkbox and scrolled content.
+- [x] 3.2 Rerun the complete Swift test suite and strict OpenSpec validation, and refresh the PR evidence; verify all checks pass and the capture shows the checked checkbox and scrolled content.
 
 ## Workflow follow-up
 
