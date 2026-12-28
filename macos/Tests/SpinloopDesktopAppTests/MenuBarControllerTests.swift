@@ -67,6 +67,7 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     private var stopped: [StopRequest] = []
     private var aliasStarts: [String] = []
     private var logRequestsValue: [String] = []
+    private var logOffsetRequestsValue: [(instanceId: String, offset: Int64)] = []
     private var listCountValue = 0
     var instances: [EngineInstance] = []
     var aliases: [Alias] = []
@@ -83,6 +84,7 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     var logError: Error?
     var logDelayNanoseconds: UInt64 = 0
     var logHandler: ((String) async throws -> LogsResponse)?
+    var logOffsetHandler: ((String, Int64) async throws -> LogsResponse)?
     private var pingCountValue = 0
     var pingDelayNanoseconds: UInt64 = 0
     var pingHandler: (() async throws -> PingResponse)?
@@ -103,6 +105,12 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return logRequestsValue
+    }
+
+    var logOffsetRequests: [(instanceId: String, offset: Int64)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return logOffsetRequestsValue
     }
 
     var listCount: Int {
@@ -157,8 +165,20 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
 
     func logs(instanceId: String) async throws -> LogsResponse {
         recordLogRequest(instanceId)
+        return try await performLogRequest(instanceId: instanceId, offset: nil)
+    }
+
+    func logs(instanceId: String, offset: Int64) async throws -> LogsResponse {
+        recordLogRequest(instanceId, offset: offset)
+        return try await performLogRequest(instanceId: instanceId, offset: offset)
+    }
+
+    private func performLogRequest(instanceId: String, offset: Int64?) async throws -> LogsResponse {
         if logDelayNanoseconds > 0 {
             try? await Task.sleep(nanoseconds: logDelayNanoseconds)
+        }
+        if let offset, let logOffsetHandler {
+            return try await logOffsetHandler(instanceId, offset)
         }
         if let logHandler {
             return try await logHandler(instanceId)
@@ -193,9 +213,12 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
         lock.unlock()
     }
 
-    private func recordLogRequest(_ instanceId: String) {
+    private func recordLogRequest(_ instanceId: String, offset: Int64? = nil) {
         lock.lock()
         logRequestsValue.append(instanceId)
+        if let offset {
+            logOffsetRequestsValue.append((instanceId: instanceId, offset: offset))
+        }
         lock.unlock()
     }
 

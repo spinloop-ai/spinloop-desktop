@@ -149,6 +149,30 @@ struct DaemonClientTests {
         #expect(!encoded.contains("/private/host-log"))
     }
 
+    @Test func testLogsWithOffsetUsesQueryAndRejectsNegativeOffset() async throws {
+        let transport = FakeTransport { request in
+            self.response(request, body: #"{"content":"appended","nextOffset":49,"size":49}"#)
+        }
+        let client = URLSessionDaemonClient(
+            baseURL: URL(string: "http://127.0.0.1:4242")!,
+            token: "daemon-secret",
+            transport: transport
+        )
+
+        let logs = try await client.logs(instanceId: "engine/one", offset: 42)
+
+        #expect(logs.content == "appended")
+        #expect(logs.nextOffset == 49)
+        let request = try #require(transport.requests.first)
+        #expect(request.url?.absoluteString == "http://127.0.0.1:4242/v1/engines/engine%2Fone/logs?offset=42")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer daemon-secret")
+
+        _ = await #expect(throws: DaemonClientError.invalidResponse(""), performing: {
+            _ = try await client.logs(instanceId: "engine/one", offset: -1)
+        })
+        #expect(transport.requests.count == 1)
+    }
+
     @Test func testLogsDecodesMissingAndRejectsBlankIdentity() async throws {
         let transport = FakeTransport { request in
             self.response(request, body: #"{"content":"","nextOffset":0,"size":0,"missing":true}"#)
