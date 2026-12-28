@@ -35,9 +35,11 @@ The existing generation counter will be advanced whenever loading or following c
 
 ### Render appends, replacements, and control state centrally
 
-Normal incremental responses append only their new `content`; full responses and `staleOffset` responses replace the text. Store the returned cursor after every successful non-missing response. Scroll to the end only when followed content changes, using an injectable scroll closure for deterministic tests.
+Normal incremental responses append an attributed string directly to `NSTextStorage`, preserving the existing text and attributes. Empty responses leave the text storage untouched. Full responses and `staleOffset` responses replace the text only when the content differs. Store the returned cursor after every successful non-missing response.
 
-Create **Follow Logs** as a toggle button beside **Refresh**. A single control-update path will set the toggle state and disable **Refresh** while following. The programmatic `refresh()` method will also guard against following, so disabling the button is not the only enforcement.
+Enabling follow immediately scrolls to the end; subsequent non-empty appends and replacements scroll after ensuring text layout. Use an injectable scroll observer for deterministic tests and verify the real text view's visible rectangle as well.
+
+Create **Follow Logs** as a checkbox beside **Refresh**, with a visible checked and unchecked state. A single control-update path will set the checkbox state and disable **Refresh** while following. The programmatic `refresh()` method will also guard against following, so disabling the button is not the only enforcement.
 
 ### Stop cleanly on lifecycle changes and unsafe baselines
 
@@ -49,7 +51,7 @@ A missing log or request failure during following will stop the task, clear the 
 
 - [A long follow session can grow the text view without bound] → Preserve all followed output rather than silently dropping it; any future retention limit needs separately specified behaviour.
 - [Existing custom clients do not implement incremental logs] → The default overload fails closed with the existing sanitised unsupported-operation error; the built-in client and test fake will implement offsets.
-- [AppKit scrolling and real time make tests flaky] → Inject the polling interval and scroll action, and test request cursors, control state, and cancellation deterministically.
+- [AppKit scrolling and real time make tests flaky] → Inject the polling interval and scroll observer, and verify request cursors, control state, visible rectangles, preserved attributes, and cancellation deterministically.
 
 ## Migration Plan
 

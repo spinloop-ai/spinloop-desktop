@@ -35,12 +35,28 @@ When the daemon reports that no log exists, the window SHALL say so distinctly f
 ## ADDED Requirements
 
 ### Requirement: Follow Logs appends new output
-The log window SHALL provide a **Follow Logs** toggle. While enabled, the window SHALL periodically request output after the last received offset, append new content, scroll to the newest output, and disable **Refresh**.
+The log window SHALL provide a **Follow Logs** checkbox with a visible checked state. Enabling it SHALL immediately scroll to the end and disable **Refresh**. While enabled, the window SHALL periodically request output after the last received offset, append new content, and scroll to the newest output.
+
+#### Scenario: Enabling follow shows state and scrolls immediately
+- **WHEN** the user enables **Follow Logs**
+- **THEN** the checkbox shows its checked state, the view scrolls to the end without waiting for another response, and **Refresh** is disabled
 
 #### Scenario: Incremental response extends the displayed log
 - **GIVEN** an initial bounded response with content and a resume offset
 - **WHEN** following is enabled and the daemon returns content appended after that offset
 - **THEN** the request uses the previous offset, the new content is appended, the view scrolls to the end, and the next request uses the returned `nextOffset`
+
+### Requirement: Follow rendering preserves existing content
+Incremental responses SHALL append to the existing text storage without replacing its content or attributes. Empty responses SHALL NOT redraw or reset the text view.
+
+#### Scenario: Empty response leaves the view untouched
+- **GIVEN** displayed text with custom attributes and a scroll position
+- **WHEN** a following response contains no new content
+- **THEN** the text, attributes, and scroll position are unchanged and no redraw is triggered
+
+#### Scenario: Incremental append preserves existing attributes
+- **WHEN** a following response contains new content
+- **THEN** only the new content is appended and the existing text and attributes remain unchanged
 
 #### Scenario: Refresh is disabled while following
 - **WHEN** following is enabled

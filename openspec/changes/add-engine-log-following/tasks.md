@@ -11,10 +11,13 @@
 - [x] 2.2 Implement sequential cursor-based polling, append/replace rendering, end scrolling, and stale-offset recovery with injectable interval and scroll action; verify tests cover appended content, successive cursors, scrolling, empty responses, and stale replacement.
 - [x] 2.3 Cancel following on toggle-off, instance selection, and window close, and stop on missing logs or failures with safe messaging; verify tests cover cancellation, late responses, restored refresh state, and sanitised failures.
 - [x] 2.4 Update `macos/README.md` with opt-in following, incremental append behaviour, and the **Refresh** interlock; verify the documentation matches the implemented controls and that no polling is documented while follow is off.
+- [ ] 2.5 Correct the follow checkbox and rendering so enabling scrolls immediately, the checked state is visible, incremental appends preserve existing text storage, and empty polls do not redraw; verify focused tests cover the checkbox style, actual visible rectangle, preserved attributes, and empty responses.
+- [ ] 2.6 Update the user documentation to describe the visible **Follow Logs** checkbox and immediate scroll on enable; verify the root and macOS guides match the corrected behaviour.
 
 ## 3. Integration verification
 
 - [x] 3.1 Run the complete Swift test suite and `npx openspec validate --all --strict`; verify all tests and specification validation pass.
+- [ ] 3.2 Rerun the complete Swift test suite and strict OpenSpec validation, and refresh the PR evidence; verify all checks pass and the capture shows the checked checkbox and scrolled content.
 
 ## Workflow follow-up
 
