@@ -19,7 +19,7 @@
 
 - [x] 3.1 Run the complete Swift test suite and `npx openspec validate --all --strict`; verify all tests and specification validation pass.
 - [x] 3.2 Rerun the complete Swift test suite and strict OpenSpec validation, and refresh the PR evidence; verify all checks pass and the capture shows the checked checkbox and scrolled content.
-- [ ] 3.3 Rerun the complete Swift test suite and strict OpenSpec validation after the resize fix; verify all local and PR checks pass on the final HEAD.
+- [x] 3.3 Rerun the complete Swift test suite and strict OpenSpec validation after the resize fix; verify all local and PR checks pass on the final HEAD.
 
 ## Workflow follow-up
 
