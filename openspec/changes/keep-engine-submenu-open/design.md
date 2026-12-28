@@ -11,12 +11,14 @@
 - Update existing engine statistics on every changed poll while preserving menu, submenu, item, and chart-view identities.
 - Omit chart rows with no current value and no non-nil history sample while retaining history-only rows.
 - Emit supplementary text only for available ETA, request, and generation-token values, without chart-backed resource duplicates.
+- Preserve the menu’s native glass material behind chart content on every supported macOS version.
 - Keep structural and non-engine presentation changes deferred until all open menus close.
 - Retain the existing polling interval, daemon requests, and nested-menu callback tracking.
 
 **Non-Goals:**
 
 - No live insertion, removal, or reordering of menu items.
+- No custom `NSGlassEffectView` hierarchy or deployment-target change; the existing menu supplies the material.
 - No changes to daemon APIs, authentication, engine actions, or window presentation.
 
 ## Decisions
@@ -39,6 +41,10 @@ When a new snapshot differs only in live values, update the existing items and s
 
 Tag engine heading, identity, uptime, chart, and metric-line items with their engine index and row kind when building the submenu. Live updates use that metadata rather than fixed item offsets, so action items and separators are not mistaken for statistic rows. Compatibility checks still require the same engine actions, chart labels, and metric-line counts before any in-place update.
 
+### Preserve native menu material
+
+Remove `NSColor.controlBackgroundColor` and the bounds fill from `MetricChartView.draw`. Labels, gauges, and sparklines continue drawing directly in the existing view, while untouched pixels remain transparent so the menu’s native material shows through. This avoids nesting additional glass effects inside an already-translucent menu and requires no availability checks. A rendering regression test will inspect an untouched corner pixel for zero alpha.
+
 ### Redraw existing chart views
 
 Add an update method to `MetricChartView` that replaces its value-type row, refreshes its tooltip, and calls `needsDisplay` when the row changes. Accessibility text remains derived from the current row. The view itself stays attached to the same menu item; no replacement view or menu update cycle is required.
@@ -56,4 +62,4 @@ Keep the set of open menu object identities and the Engines/Aliases delegates fr
 
 ## Migration Plan
 
-No persisted state or API migration is required. The next app build keeps the five-second polling and open-submenu identity guarantees, refreshes visible statistics in place, and omits unavailable chart and supplementary text rows without duplicating named resources. Rollback restores the previous presentation and controller.
+No persisted state or API migration is required. The next app build keeps the five-second polling and open-submenu identity guarantees, refreshes visible statistics in place, omits unavailable rows without duplicating named resources, and preserves native menu material behind charts. Rollback restores the previous presentation and controller.

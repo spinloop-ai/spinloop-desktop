@@ -46,3 +46,10 @@ The application SHALL keep the redraw guard active while any top-level menu or s
 #### Scenario: Structural changes wait until all menus close
 - **WHEN** engine rows, aliases, connection state, or other menu structure change while a menu or submenu is open
 - **THEN** the existing structure remains intact and the latest structural presentation is applied after all open menus close
+
+### Requirement: Chart panels preserve native menu material
+Chart views SHALL NOT paint an opaque background over the menu’s native material, and their labels, gauges, and sparklines SHALL remain visible.
+
+#### Scenario: Native glass remains visible behind charts
+- **WHEN** a chart view draws within a menu with translucent native material
+- **THEN** untouched pixels remain transparent so the native material shows through while the chart content remains visible
