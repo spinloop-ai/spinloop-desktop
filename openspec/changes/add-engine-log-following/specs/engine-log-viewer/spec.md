@@ -46,6 +46,14 @@ The log window SHALL provide a **Follow Logs** checkbox with a visible checked s
 - **WHEN** following is enabled and the daemon returns content appended after that offset
 - **THEN** the request uses the previous offset, the new content is appended, the view scrolls to the end, and the next request uses the returned `nextOffset`
 
+#### Scenario: Refresh is disabled while following
+- **WHEN** following is enabled
+- **THEN** **Refresh** is disabled and its action does not issue a request
+
+#### Scenario: Refresh is restored when following stops
+- **WHEN** following is disabled
+- **THEN** **Refresh** is enabled
+
 ### Requirement: Follow rendering preserves existing content
 Incremental responses SHALL append to the existing text storage without replacing its content or attributes. Empty responses SHALL NOT redraw or reset the text view.
 
@@ -58,13 +66,13 @@ Incremental responses SHALL append to the existing text storage without replacin
 - **WHEN** a following response contains new content
 - **THEN** only the new content is appended and the existing text and attributes remain unchanged
 
-#### Scenario: Refresh is disabled while following
-- **WHEN** following is enabled
-- **THEN** **Refresh** is disabled and its action does not issue a request
+### Requirement: Log text rewraps at the current window width
+The log window SHALL resize its text container with the scroll view's current content width so wrapping uses the latest width in both directions.
 
-#### Scenario: Refresh is restored when following stops
-- **WHEN** following is disabled
-- **THEN** **Refresh** is enabled
+#### Scenario: Window resize recalculates wrapping
+- **GIVEN** log text laid out at an initial window width
+- **WHEN** the window becomes narrower or wider
+- **THEN** the text container adopts the new content width and recalculates wrapping without replacing the log content
 
 ### Requirement: Following stops with its context
 Following SHALL stop when toggled off, when another instance is selected, or when the window closes. Stopping SHALL cancel outstanding follow work and re-enable **Refresh**.

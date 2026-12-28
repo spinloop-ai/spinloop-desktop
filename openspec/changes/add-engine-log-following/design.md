@@ -39,6 +39,8 @@ Normal incremental responses append an attributed string directly to `NSTextStor
 
 Enabling follow immediately scrolls to the end; subsequent non-empty appends and replacements scroll after ensuring text layout. Use an injectable scroll observer for deterministic tests and verify the real text view's visible rectangle as well.
 
+Size the document text view to track the scroll view's clip width with width autoresizing and vertical resizability. Disable horizontal resizing so the text container rewraps at the current width instead of retaining its initial width, and preserve the existing text storage during window resizes.
+
 Create **Follow Logs** as a checkbox beside **Refresh**, with a visible checked and unchecked state. A single control-update path will set the checkbox state and disable **Refresh** while following. The programmatic `refresh()` method will also guard against following, so disabling the button is not the only enforcement.
 
 ### Stop cleanly on lifecycle changes and unsafe baselines

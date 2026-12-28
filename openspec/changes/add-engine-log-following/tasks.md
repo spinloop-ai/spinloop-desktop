@@ -13,11 +13,13 @@
 - [x] 2.4 Update `macos/README.md` with opt-in following, incremental append behaviour, and the **Refresh** interlock; verify the documentation matches the implemented controls and that no polling is documented while follow is off.
 - [x] 2.5 Correct the follow checkbox and rendering so enabling scrolls immediately, the checked state is visible, incremental appends preserve existing text storage, and empty polls do not redraw; verify focused tests cover the checkbox style, actual visible rectangle, preserved attributes, and empty responses.
 - [x] 2.6 Update the user documentation to describe the visible **Follow Logs** checkbox and immediate scroll on enable; verify the root and macOS guides match the corrected behaviour.
+- [ ] 2.7 Make the document text view and text container track the scroll view's current width so log wrapping updates after narrower and wider window resizes; verify with a real-window resize regression that also preserves the log content.
 
 ## 3. Integration verification
 
 - [x] 3.1 Run the complete Swift test suite and `npx openspec validate --all --strict`; verify all tests and specification validation pass.
 - [x] 3.2 Rerun the complete Swift test suite and strict OpenSpec validation, and refresh the PR evidence; verify all checks pass and the capture shows the checked checkbox and scrolled content.
+- [ ] 3.3 Rerun the complete Swift test suite and strict OpenSpec validation after the resize fix; verify all local and PR checks pass on the final HEAD.
 
 ## Workflow follow-up
 
