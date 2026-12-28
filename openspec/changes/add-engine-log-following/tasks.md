@@ -1,0 +1,21 @@
+# Tasks
+
+## 1. Incremental daemon requests
+
+- [ ] 1.1 Add the source-compatible `logs(instanceId:offset:)` client overload and query-item request support, rejecting negative offsets before transport; verify the core target builds.
+- [ ] 1.2 Add daemon client tests for the escaped instance route, exact offset query, bearer authentication, and negative-offset rejection; verify the focused tests pass.
+
+## 2. Follow Logs window behaviour
+
+- [ ] 2.1 Add the **Follow Logs** toggle and centralised button state, disable and guard **Refresh** while following, and extend the test fake to record offset requests; verify focused control-state tests pass.
+- [ ] 2.2 Implement sequential cursor-based polling, append/replace rendering, end scrolling, and stale-offset recovery with injectable interval and scroll action; verify tests cover appended content, successive cursors, scrolling, empty responses, and stale replacement.
+- [ ] 2.3 Cancel following on toggle-off, instance selection, and window close, and stop on missing logs or failures with safe messaging; verify tests cover cancellation, late responses, restored refresh state, and sanitised failures.
+- [ ] 2.4 Update `macos/README.md` with opt-in following, incremental append behaviour, and the **Refresh** interlock; verify the documentation matches the implemented controls and that no polling is documented while follow is off.
+
+## 3. Integration verification
+
+- [ ] 3.1 Run the complete Swift test suite and `npx openspec validate --all --strict`; verify all tests and specification validation pass.
+
+## Workflow follow-up
+
+- Archive this OpenSpec change before merging so `openspec/specs/engine-log-viewer/spec.md` is updated.
