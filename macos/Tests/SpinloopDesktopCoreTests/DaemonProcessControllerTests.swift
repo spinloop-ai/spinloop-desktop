@@ -197,6 +197,7 @@ struct DaemonProcessControllerTests {
         socketPath: String
     ) async throws -> (DaemonProcessController, FakeDaemonProcessLauncher) {
         let launcher = FakeDaemonProcessLauncher(process: process)
+        let clock = FakeMonotonicClock()
         let controller = DaemonProcessController(
             launcher: launcher,
             readinessProbe: { _ in true },
@@ -205,7 +206,9 @@ struct DaemonProcessControllerTests {
             terminationTimeout: 0.03,
             terminationPollIntervalNanoseconds: 1_000_000,
             startupRetryTimeoutNanoseconds: 100_000_000,
-            startupInitialBackoffNanoseconds: 1_000_000
+            startupInitialBackoffNanoseconds: 1_000_000,
+            monotonicNow: { clock.monotonicNow() },
+            sleep: { nanoseconds in try await clock.sleep(nanoseconds) }
         )
         try await controller.start(connection: connection(socketPath: socketPath))
         return (controller, launcher)
@@ -254,13 +257,16 @@ struct DaemonProcessControllerTests {
             if attempt == 0 { throw FakeDaemonLaunchError.transient }
             return process
         }
+        let clock = FakeMonotonicClock()
         let controller = DaemonProcessController(
             launcher: launcher,
             readinessProbe: { _ in true },
             readinessTimeout: 0.02,
             readinessIntervalNanoseconds: 1_000_000,
             startupRetryTimeoutNanoseconds: 100_000_000,
-            startupInitialBackoffNanoseconds: 1_000_000
+            startupInitialBackoffNanoseconds: 1_000_000,
+            monotonicNow: { clock.monotonicNow() },
+            sleep: { nanoseconds in try await clock.sleep(nanoseconds) }
         )
 
         try await controller.start(connection: connection(socketPath: socketPath))
@@ -280,13 +286,16 @@ struct DaemonProcessControllerTests {
         let launcher = FakeDaemonProcessLauncher { attempt in
             attempt == 0 ? firstProcess : secondProcess
         }
+        let clock = FakeMonotonicClock()
         let controller = DaemonProcessController(
             launcher: launcher,
             readinessProbe: { _ in launcher.launches.count > 1 },
             readinessTimeout: 0.005,
             readinessIntervalNanoseconds: 1_000_000,
             startupRetryTimeoutNanoseconds: 100_000_000,
-            startupInitialBackoffNanoseconds: 1_000_000
+            startupInitialBackoffNanoseconds: 1_000_000,
+            monotonicNow: { clock.monotonicNow() },
+            sleep: { nanoseconds in try await clock.sleep(nanoseconds) }
         )
 
         try await controller.start(connection: connection(socketPath: socketPath))
@@ -308,13 +317,16 @@ struct DaemonProcessControllerTests {
         let launcher = FakeDaemonProcessLauncher { attempt in
             attempt == 0 ? firstProcess : secondProcess
         }
+        let clock = FakeMonotonicClock()
         let controller = DaemonProcessController(
             launcher: launcher,
             readinessProbe: { _ in true },
             readinessTimeout: 0.02,
             readinessIntervalNanoseconds: 1_000_000,
             startupRetryTimeoutNanoseconds: 100_000_000,
-            startupInitialBackoffNanoseconds: 1_000_000
+            startupInitialBackoffNanoseconds: 1_000_000,
+            monotonicNow: { clock.monotonicNow() },
+            sleep: { nanoseconds in try await clock.sleep(nanoseconds) }
         )
 
         try await controller.start(connection: connection(socketPath: socketPath))
@@ -413,6 +425,7 @@ struct DaemonProcessControllerTests {
         let process = FakeDaemonProcess()
         defer { process.finish() }
         let launcher = FakeDaemonProcessLauncher(process: process)
+        let clock = FakeMonotonicClock()
         let controller = DaemonProcessController(
             launcher: launcher,
             readinessProbe: { path in
@@ -422,7 +435,9 @@ struct DaemonProcessControllerTests {
             readinessTimeout: 0.005,
             readinessIntervalNanoseconds: 1_000_000,
             startupRetryTimeoutNanoseconds: 100_000_000,
-            startupInitialBackoffNanoseconds: 1_000_000
+            startupInitialBackoffNanoseconds: 1_000_000,
+            monotonicNow: { clock.monotonicNow() },
+            sleep: { nanoseconds in try await clock.sleep(nanoseconds) }
         )
 
         do {
@@ -502,13 +517,16 @@ struct DaemonProcessControllerTests {
         let process = FakeDaemonProcess()
         defer { process.finish() }
         let launcher = FakeDaemonProcessLauncher(process: process)
+        let clock = FakeMonotonicClock()
         let controller = DaemonProcessController(
             launcher: launcher,
             readinessProbe: { _ in false },
             readinessTimeout: 0.03,
             readinessIntervalNanoseconds: 1_000_000,
             startupRetryTimeoutNanoseconds: 5_000_000,
-            startupInitialBackoffNanoseconds: 1_000_000
+            startupInitialBackoffNanoseconds: 1_000_000,
+            monotonicNow: { clock.monotonicNow() },
+            sleep: { nanoseconds in try await clock.sleep(nanoseconds) }
         )
 
         do {
