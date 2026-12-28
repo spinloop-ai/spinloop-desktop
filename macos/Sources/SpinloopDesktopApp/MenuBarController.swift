@@ -9,10 +9,12 @@ private struct EngineMenuSnapshot: Equatable {
     let charts: [MetricChartRow]
     let metricLines: [String]
     let actionID: String?
+    let harnessLaunchable: Bool
 
     func hasSameStructure(as other: EngineMenuSnapshot) -> Bool {
         instanceID == other.instanceID &&
             actionID == other.actionID &&
+            harnessLaunchable == other.harnessLaunchable &&
             charts.map(\.label) == other.charts.map(\.label) &&
             metricLines.count == other.metricLines.count
     }
@@ -29,7 +31,6 @@ private struct EngineMenuItemMetadata {
 
     let engineIndex: Int
     let kind: Kind
-}
 
 private struct LifecycleMenuSnapshot: Equatable {
     let startVisible: Bool
@@ -106,15 +107,17 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     public private(set) var stale = false
     public private(set) var lastStartedInstanceID: String?
     public var errorMessage: String? {
-        let message = [aliasErrorMessage, daemonErrorMessage, lifecycleErrorMessage].compactMap { $0 }.joined(separator: "\n")
+        let message = [aliasErrorMessage, daemonErrorMessage, lifecycleErrorMessage, harnessErrorMessage].compactMap { $0 }.joined(separator: "\n")
         return message.isEmpty ? nil : message
     }
     private var aliasErrorMessage: String?
     private var daemonErrorMessage: String?
     private var lifecycleErrorMessage: String?
+    private var harnessErrorMessage: String?
     private var connectionConfigurationError: String?
     private let daemonTokenProvider: (any DaemonTokenProviding)?
     private let daemonTransport: (any HTTPTransport)?
+    private let harnessTerminalRunner: any HarnessTerminalRunning
     private let windowPresentation: WindowPresentation
     private let announce: (String) -> Bool
 
@@ -186,7 +189,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         settingsWindowController: SettingsWindowController? = nil,
         settingsWindowOpener: ((NSWindow) -> Void)? = nil,
         aboutWindowController: AboutWindowController? = nil,
-        windowPresentation: WindowPresentation? = nil
+        windowPresentation: WindowPresentation? = nil,
+        harnessTerminalRunner: (any HarnessTerminalRunning)? = nil
     ) {
         self.defaults = defaults
         self.environment = environment
@@ -195,6 +199,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         self.settingsWindowController = settingsWindowController
         self.aboutWindowController = aboutWindowController
         self.daemonTransport = daemonTransport
+        self.harnessTerminalRunner = harnessTerminalRunner ?? OSAScriptHarnessTerminalRunner()
         self.windowPresentation = windowPresentation ?? WindowPresentation()
         self.announce = announce ?? WindowLayout.deliverAnnouncement
         self.daemonProcessController = daemonProcessController ?? DaemonProcessController()
@@ -531,6 +536,39 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         return logWindowController?.show(instanceId: instanceId) ?? Task {}
     }
 
+    /// Opens a terminal running `harness add` for the engine's reported
+    /// endpoint, followed by `harness open`. Revalidates at click time: a
+    /// stale menu entry for an engine that has since stopped launches
+    /// nothing. This is a local terminal action and makes no daemon request.
+    public func launchHarness(instanceId: String) {
+        guard let instance = instances.first(where: { $0.instanceId == instanceId }),
+              let launch = HarnessLaunch.make(
+                  instance: instance,
+                  metrics: instance.instanceId.flatMap { metrics[$0] }
+              ) else {
+            harnessErrorMessage = HarnessLaunchError.noLaunchableEngine.localizedDescription
+            requestMenuUpdate()
+            return
+        }
+        let executable = (try? CLIDiscovery.resolve(
+            configured: connection?.cliPath,
+            environment: environment
+        )) ?? "spinloop"
+        let program = TerminalProgram.resolve(
+            override: defaults.string(forKey: AppSettings.terminalProgramKey),
+            environment: environment
+        )
+        do {
+            try harnessTerminalRunner.run(
+                script: HarnessLauncher.script(program: program, command: launch.command(executable: executable))
+            )
+            harnessErrorMessage = nil
+        } catch {
+            harnessErrorMessage = HarnessLaunchError.terminalLaunchFailed.localizedDescription
+        }
+        requestMenuUpdate()
+    }
+
     @discardableResult
     public func showAbout() -> Task<Void, Never> {
         if let configurationError = connectionConfigurationError {
@@ -851,7 +889,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 uptime: MenuPresentation.uptime(instance, instanceMetrics),
                 charts: MetricChartPresentation.rows(instanceMetrics),
                 metricLines: MenuPresentation.metricsLines(instanceMetrics),
-                actionID: actionID
+                actionID: actionID,
+                harnessLaunchable: HarnessLaunch.make(instance: instance, metrics: instanceMetrics) != nil
             )
         }
 
@@ -949,6 +988,12 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                         ))
                     }
                     if let id = instance.instanceId, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if HarnessLaunch.make(instance: instance, metrics: instanceMetrics) != nil {
+                            let harness = NSMenuItem(title: "Launch Harness", action: #selector(launchHarnessItem(_:)), keyEquivalent: "")
+                            harness.target = self
+                            harness.representedObject = id
+                            enginesMenu.addItem(harness)
+                        }
                         let stop = NSMenuItem(title: "Stop \(id)", action: #selector(stopInstanceItem(_:)), keyEquivalent: "")
                         stop.target = self
                         stop.representedObject = id
@@ -1069,6 +1114,11 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         _ = showLogs(id)
     }
 
+    @objc private func launchHarnessItem(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        launchHarness(instanceId: id)
+    }
+
     @objc private func confirmStopAll() {
         let alert = NSAlert()
         alert.messageText = "Stop all engines?"
@@ -1110,6 +1160,7 @@ public enum AppSettings {
     public static let daemonURLKey = "spinloop.daemonURL"
     public static let cliPathKey = "spinloop.cliPath"
     public static let socketPathKey = "spinloop.socketPath"
+    public static let terminalProgramKey = "spinloop.terminalProgram"
 }
 
 @MainActor

@@ -559,6 +559,75 @@ struct SettingsWindowControllerTests {
         #expect(announcements[2] == "Spinloop settings")
     }
 
+    @Test func testTerminalProgramFieldSavesOverrideAndPlaceholder() {
+        let defaults = defaults()
+        let controller = SettingsWindowController(
+            defaults: defaults,
+            environment: [:],
+            apply: { _ in },
+            openWindow: { _ in }
+        )
+        controller.show()
+
+        #expect(controller.terminalProgramField != nil)
+        #expect(controller.terminalProgramField?.stringValue == "")
+        #expect(controller.terminalProgramField?.placeholderString == "Auto-detect (Terminal / iTerm2)")
+
+        controller.terminalProgramField?.stringValue = "iTerm2"
+        #expect(controller.save())
+        #expect(defaults.string(forKey: AppSettings.terminalProgramKey) == "iTerm2")
+    }
+
+    @Test func testStoredTerminalProgramPopulatesField() {
+        let defaults = defaults()
+        defaults.set("Terminal", forKey: AppSettings.terminalProgramKey)
+        let controller = SettingsWindowController(
+            defaults: defaults,
+            environment: [:],
+            apply: { _ in },
+            openWindow: { _ in }
+        )
+        controller.show()
+        #expect(controller.terminalProgramField?.stringValue == "Terminal")
+        #expect(controller.terminalProgramField?.placeholderString == "")
+    }
+
+    @Test func testClearingTerminalProgramRemovesOverride() {
+        let defaults = defaults()
+        defaults.set("iTerm2", forKey: AppSettings.terminalProgramKey)
+        let controller = SettingsWindowController(
+            defaults: defaults,
+            environment: [:],
+            apply: { _ in },
+            openWindow: { _ in }
+        )
+        controller.show()
+        controller.terminalProgramField?.stringValue = ""
+
+        #expect(controller.save())
+        #expect(defaults.object(forKey: AppSettings.terminalProgramKey) == nil)
+    }
+
+    @Test func testInvalidTerminalProgramIsRejectedWithoutApplying() {
+        let defaults = defaults()
+        var applyCount = 0
+        let controller = SettingsWindowController(
+            defaults: defaults,
+            environment: [:],
+            apply: { _ in applyCount += 1 },
+            openWindow: { _ in }
+        )
+        controller.show()
+        controller.cliPathField?.stringValue = "/opt/homebrew/bin/spinloop"
+        controller.terminalProgramField?.stringValue = "WezTerm"
+
+        #expect(!controller.save())
+        #expect(applyCount == 0)
+        #expect(controller.errorMessage?.contains("Unknown terminal program") == true)
+        #expect(defaults.object(forKey: AppSettings.terminalProgramKey) == nil)
+        #expect(defaults.object(forKey: AppSettings.cliPathKey) == nil)
+    }
+
     private func selectPane(at index: Int, controller: SettingsWindowController) throws {
         let segmented = try #require(controller.destinationSegmentedControl)
         segmented.setSelected(index == 0, forSegment: 0)

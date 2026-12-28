@@ -239,6 +239,16 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     }
 }
 
+private final class FakeHarnessTerminalRunner: HarnessTerminalRunning, @unchecked Sendable {
+    var scripts: [[String]] = []
+    var error: Error?
+
+    func run(script: [String]) throws {
+        if let error { throw error }
+        scripts.append(script)
+    }
+}
+
 @MainActor
 private final class FakeDaemonProcessController: DaemonProcessControlling, @unchecked Sendable {
     var state: DaemonProcessController.State = .idle
@@ -290,7 +300,8 @@ struct MenuBarControllerTests {
         daemonProcessController: (any DaemonProcessControlling)? = nil,
         daemonTransport: (any HTTPTransport)? = nil,
         aboutWindowController: AboutWindowController? = nil,
-        announce: ((String) -> Bool)? = nil
+        announce: ((String) -> Bool)? = nil,
+        harnessTerminalRunner: (any HarnessTerminalRunning)? = nil
     ) -> (MenuBarController, FakeDaemonClient, UserDefaults) {
         let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
         let controller = MenuBarController(
@@ -304,9 +315,19 @@ struct MenuBarControllerTests {
             connection: connection,
             daemonProcessController: daemonProcessController,
             aboutWindowController: aboutWindowController,
-            windowPresentation: testWindowPresentation()
+            windowPresentation: testWindowPresentation(),
+            harnessTerminalRunner: harnessTerminalRunner
         )
         return (controller, client, defaults)
+    }
+
+    private func harnessConnection() -> ResolvedDaemonConnection {
+        ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/spinloop-test",
+            cliPath: "/bin/echo",
+            socketPath: "/tmp/spinloop-test/daemon.sock",
+            endpoint: .unix(socketPath: "/tmp/spinloop-test/daemon.sock")
+        )
     }
 
     @Test func testStartSpinloopActivatesUDSAndStopIsSeparate() async throws {
@@ -1661,5 +1682,95 @@ struct MenuBarControllerTests {
         let aliasBody = String(data: aliasRequest.httpBody ?? Data(), encoding: .utf8) ?? ""
         #expect(aliasBody.isEmpty || aliasBody == "{}")
         #expect(controller.errorMessage == nil)
+    }
+
+    @Test func testLaunchHarnessShownOnlyForRunningLaunchableEngines() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "running", state: .running, runner: "llamacpp", model: "org/model", engine: EngineEndpoint(port: 9931)),
+            EngineInstance(instanceId: "stopped", state: .stopped, runner: "llamacpp", model: "org/model", engine: EngineEndpoint(port: 9931)),
+            EngineInstance(instanceId: "crashed", state: .crashed, runner: "llamacpp", model: "org/model", engine: EngineEndpoint(port: 9931)),
+            EngineInstance(instanceId: "no-port", state: .running, runner: "llamacpp", model: "org/model"),
+            EngineInstance(instanceId: "no-model", state: .running, runner: "llamacpp", engine: EngineEndpoint(port: 9931))
+        ]
+        let (controller, _, _) = makeController(client: client, connection: harnessConnection())
+        await controller.refresh().value
+
+        let harnessItems = allMenuItems(controller.menu).filter { $0.title == "Launch Harness" }
+        #expect(harnessItems.count == 1)
+        #expect((harnessItems.first?.representedObject as? String) == "running")
+    }
+
+    @Test func testLaunchHarnessItemRunsTerminalScriptWithDiscoveredCLI() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "one", state: .running, runner: "llamacpp", model: "org/model", servedName: "my-model", contextSize: 32768, engine: EngineEndpoint(port: 9931))
+        ]
+        let runner = FakeHarnessTerminalRunner()
+        let (controller, _, _) = makeController(client: client, connection: harnessConnection(), harnessTerminalRunner: runner)
+        await controller.refresh().value
+        let item = try #require(allMenuItems(controller.menu).first { $0.title == "Launch Harness" })
+        let action = try #require(item.action)
+
+        NSApplication.shared.sendAction(action, to: item.target, from: item)
+
+        #expect(runner.scripts.count == 1)
+        let script = runner.scripts.first ?? []
+        #expect(script.contains { $0.contains("tell application \"Terminal\"") })
+        let joined = script.joined(separator: " ")
+        #expect(joined.contains("'/bin/echo' 'harness' 'add' '-p' 'llamacpp' '-m' 'my-model' '-u' 'http://127.0.0.1:9931/v1' '-c' '32768' && '/bin/echo' 'harness' 'open'"))
+    }
+
+    @Test func testLaunchHarnessUsesStoredTerminalOverride() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "one", state: .running, runner: "llamacpp", model: "org/model", engine: EngineEndpoint(port: 9931))
+        ]
+        let runner = FakeHarnessTerminalRunner()
+        let (controller, _, defaults) = makeController(client: client, connection: harnessConnection(), harnessTerminalRunner: runner)
+        defaults.set("iTerm2", forKey: AppSettings.terminalProgramKey)
+        await controller.refresh().value
+
+        controller.launchHarness(instanceId: "one")
+
+        #expect(runner.scripts.count == 1)
+        let script = runner.scripts.first ?? []
+        #expect(script.contains { $0.contains("tell application \"iTerm\" to create window with default profile") })
+        #expect(script.contains { $0.contains("write text") })
+    }
+
+    @Test func testLaunchHarnessDoesNotRunWhenEngineNoLongerRunning() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "one", state: .running, runner: "llamacpp", model: "org/model", engine: EngineEndpoint(port: 9931))
+        ]
+        let runner = FakeHarnessTerminalRunner()
+        let (controller, _, _) = makeController(client: client, connection: harnessConnection(), harnessTerminalRunner: runner)
+        await controller.refresh().value
+
+        client.instances = [
+            EngineInstance(instanceId: "one", state: .stopped, runner: "llamacpp", model: "org/model", engine: EngineEndpoint(port: 9931))
+        ]
+        await controller.refresh().value
+        controller.launchHarness(instanceId: "one")
+
+        #expect(runner.scripts.isEmpty)
+        #expect(controller.errorMessage?.contains("not running") == true)
+    }
+
+    @Test func testLaunchHarnessFailureIsSanitisedMenuError() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "one", state: .running, runner: "llamacpp", model: "org/model", engine: EngineEndpoint(port: 9931))
+        ]
+        let runner = FakeHarnessTerminalRunner()
+        runner.error = HarnessLaunchError.terminalLaunchFailed
+        let (controller, _, _) = makeController(client: client, connection: harnessConnection(), harnessTerminalRunner: runner)
+        await controller.refresh().value
+
+        controller.launchHarness(instanceId: "one")
+
+        #expect(runner.scripts.isEmpty)
+        #expect(controller.errorMessage?.contains("Could not open a terminal") == true)
     }
 }
