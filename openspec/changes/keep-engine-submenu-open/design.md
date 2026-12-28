@@ -2,43 +2,48 @@
 
 ## Context
 
-`MenuBarController` already compares menu-presentable snapshots and defers `removeAllItems()` while `isMenuOpen` is true. However, only the top-level `NSMenu` receives the controller as its delegate, and every close callback clears the same Boolean. A submenu close can therefore release the guard while the top-level menu is still open, allowing the next poll to destroy the visible submenu.
+`MenuBarController` compares menu-presentable snapshots before rebuilding. The first submenu fix tracks open menu identities and installs delegates on Engines and Aliases, but it defers every changed snapshot while any menu is open. Polling therefore fetches fresh metrics without updating the visible statistics. Rebuilding the whole menu would update them but destroy the open submenu.
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- Preserve menu and submenu identity during periodic refreshes while any menu is open.
-- Apply the latest pending snapshot after the final open menu closes.
-- Keep the existing polling interval and daemon requests unchanged.
+- Update existing engine statistics on every changed poll while preserving menu, submenu, item, and chart-view identities.
+- Keep structural and non-engine presentation changes deferred until all open menus close.
+- Retain the existing polling interval, daemon requests, and nested-menu callback tracking.
 
 **Non-Goals:**
 
-- No live structural rebuild of an open submenu.
+- No live insertion, removal, or reordering of menu items.
 - No changes to daemon APIs, authentication, engine actions, or window presentation.
 
 ## Decisions
 
-### Track menu identity, not a single Boolean
+### Separate live engine values from menu structure
 
-Keep a set of object identities for menus that have received `menuWillOpen` but not yet `menuDidClose`. The redraw guard is active while that set is non-empty. A close callback removes only its own menu and schedules a flush; the flush runs only if no menus remain open at execution time. This handles both callback orders when a submenu and its parent close.
+Treat engine headings, identity, uptime, chart values, metric-line values, and the running count as live presentation. Treat engine count/order, action identity, chart labels, metric-line count, aliases, connection state, lifecycle messages, and error/status layout as structure.
 
-An alternative of counting callbacks is simpler but cannot distinguish duplicate or out-of-order events as reliably as identity tracking. A single Boolean remains insufficient because a child close must not clear the parent's state.
+When a new snapshot differs only in live values, update the existing items and set the rendered snapshot to the new value. If anything structural also differs, retain the current items and store the latest pending snapshot for a rebuild after the last menu closes. A later snapshot that can be represented entirely through live updates clears that pending rebuild.
 
-### Install the existing delegate on every owned submenu
+### Address presentation items by metadata
 
-Set the controller as the delegate of the Engines and Aliases `NSMenu` instances when they are built. These menus are newly created and have no other delegate to preserve. The top-level menu keeps its existing delegate assignment.
+Tag engine heading, identity, uptime, chart, and metric-line items with their engine index and row kind when building the submenu. Live updates use that metadata rather than fixed item offsets, so action items and separators are not mistaken for statistic rows. Compatibility checks still require the same engine actions, chart labels, and metric-line counts before any in-place update.
 
-### Retain snapshot-based rendering
+### Redraw existing chart views
 
-Continue comparing snapshots before rebuilding. While the set is non-empty, store the newest snapshot; when the last menu closes, render that snapshot once. Unchanged polls still leave all menu items untouched. This avoids both redundant reconstruction and repeated destructive redraws of an open submenu.
+Add an update method to `MetricChartView` that replaces its value-type row, refreshes its tooltip, and calls `needsDisplay` when the row changes. Accessibility text remains derived from the current row. The view itself stays attached to the same menu item; no replacement view or menu update cycle is required.
+
+### Track menu identity independently
+
+Keep the set of open menu object identities and the Engines/Aliases delegates from the first fix. A child close removes only its own identity, and a queued flush runs only when no menus remain open. Live updates do not depend on close callbacks.
 
 ## Risks / Trade-offs
 
-- **[Out-of-order AppKit callbacks]** A parent or child close may arrive after another menu opens → remove only the reported identity and check the set again on the main queue before flushing.
-- **[Continuous metrics]** Every poll can produce a new snapshot → keep only the latest pending snapshot and rebuild once after close rather than queueing redraws.
-- **[Delegate lifetime]** The controller owns the menus and is their delegate → use the existing controller lifetime and weak flush closure to avoid retaining it through queued work.
+- **[AppKit visible-item invalidation]** Text and custom views need explicit updates → assign item titles and invalidate changed chart views; tests assert value, tooltip, identity, and redraw state.
+- **[Structure changes during polling]** GPU rows or metric lines can appear or disappear → classify these as structural and defer them rather than partially mutating an open menu.
+- **[Out-of-order callbacks]** A parent or child close may arrive after another menu opens → remove only the reported identity and check the set again on the main queue before flushing.
+- **[Continuous metrics]** Every poll can produce a new snapshot → update only existing values and retain only the latest pending structural snapshot.
 
 ## Migration Plan
 
-No persisted state or API migration is required. The next app build retains the current five-second polling and deferred presentation behaviour, with correct nested-menu tracking. Rollback restores the previous controller and tests.
+No persisted state or API migration is required. The next app build keeps the five-second polling and open-submenu identity guarantees while refreshing visible statistics in place. Rollback restores the previous controller and chart view.
