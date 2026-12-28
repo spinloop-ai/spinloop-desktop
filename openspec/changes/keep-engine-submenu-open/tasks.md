@@ -2,12 +2,12 @@
 
 ## 1. Nested menu lifecycle
 
-- [ ] 1.1 Track open top-level and submenu identities and install the controller delegate on Engines and Aliases; verify a regression test proves a submenu close does not release the parent menu guard and refreshes retain submenu instances
-- [ ] 1.2 Flush the latest pending snapshot only after the last open menu closes and update `macos/README.md`; verify the close-time regression test and the documented behaviour
+- [x] 1.1 Track open top-level and submenu identities and install the controller delegate on Engines and Aliases; verify a regression test proves a submenu close does not release the parent menu guard and refreshes retain submenu instances
+- [x] 1.2 Flush the latest pending snapshot only after the last open menu closes and update `macos/README.md`; verify the close-time regression test and the documented behaviour
 
 ## 2. Integration verification
 
-- [ ] 2.1 Run the full Swift test suite and strict OpenSpec validation; verify all tests and validation pass
+- [x] 2.1 Run the full Swift test suite and strict OpenSpec validation; verify all tests and validation pass
 
 ## Workflow follow-up
 

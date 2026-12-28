@@ -64,7 +64,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private var initialConnectionAttempt = true
     private var renderedMenuSnapshot: MenuSnapshot?
     private var pendingMenuSnapshot: MenuSnapshot?
-    private var isMenuOpen = false
+    private var openMenus: Set<ObjectIdentifier> = []
+    private var isMenuOpen: Bool { !openMenus.isEmpty }
 
     private var usesExplicitHTTPConnection: Bool {
         guard let connection else { return false }
@@ -611,6 +612,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             let enginesItem = NSMenuItem(title: "Engines (\(runningCount) running)", action: nil, keyEquivalent: "")
             enginesItem.isEnabled = true
             let enginesMenu = NSMenu(title: "Engines")
+            enginesMenu.delegate = self
             if instances.isEmpty {
                 enginesMenu.addItem(disabledItem("No engine instances"))
             } else {
@@ -654,6 +656,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             let aliasesItem = NSMenuItem(title: "Aliases", action: nil, keyEquivalent: "")
             aliasesItem.isEnabled = true
             let aliasesMenu = NSMenu(title: "Aliases")
+            aliasesMenu.delegate = self
             if aliases.isEmpty {
                 aliasesMenu.addItem(disabledItem("No registered aliases"))
             } else {
@@ -688,13 +691,14 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     public func menuWillOpen(_ menu: NSMenu) {
-        isMenuOpen = true
+        openMenus.insert(ObjectIdentifier(menu))
     }
 
     public func menuDidClose(_ menu: NSMenu) {
-        isMenuOpen = false
+        openMenus.remove(ObjectIdentifier(menu))
         DispatchQueue.main.async { [weak self] in
-            self?.requestMenuUpdate()
+            guard let self, self.openMenus.isEmpty else { return }
+            self.requestMenuUpdate()
         }
     }
 

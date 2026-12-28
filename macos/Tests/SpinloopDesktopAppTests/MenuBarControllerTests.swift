@@ -921,6 +921,45 @@ struct MenuBarControllerTests {
         #expect(chartRows.contains { $0.row.label == "CPU" && $0.row.current == 90 })
     }
 
+    @Test func testSubmenuCloseKeepsParentMenuRedrawGuard() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 10))
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalItems = controller.menu.items
+        let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+        let originalAliasesItem = try #require(controller.menu.items.first { $0.title == "Aliases" })
+        let originalAliasesMenu = try #require(originalAliasesItem.submenu)
+        #expect(originalEnginesMenu.delegate != nil)
+        #expect(originalAliasesMenu.delegate != nil)
+
+        controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalEnginesMenu)
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 90))
+        await controller.refresh().value
+        controller.menuDidClose(originalEnginesMenu)
+        await drainMainQueue()
+
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 50))
+        await controller.refresh().value
+
+        #expect(controller.menu.items.count == originalItems.count)
+        for (current, original) in zip(controller.menu.items, originalItems) {
+            #expect(current === original)
+        }
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+
+        let updatedEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        #expect(updatedEnginesItem !== originalEnginesItem)
+        let chartRows = updatedEnginesItem.submenu?.items.compactMap { $0.view as? MetricChartView } ?? []
+        #expect(chartRows.contains { $0.row.label == "CPU" && $0.row.current == 50 })
+    }
+
     @Test func testExplicitActionAlsoDefersMenuUpdateWhileOpen() async throws {
         let client = FakeDaemonClient()
         client.instances = [EngineInstance(instanceId: "one", state: .running)]
