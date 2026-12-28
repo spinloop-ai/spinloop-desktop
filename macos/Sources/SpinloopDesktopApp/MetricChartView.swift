@@ -50,6 +50,28 @@ public final class MetricChartView: NSView, NSSecureCoding {
         "\(row.label): \(row.currentText ?? MenuPresentation.unavailable)"
     }
 
+    static func gaugeColour(for row: MetricChartRow, value: Double) -> NSColor {
+        thresholdColour(for: row, value: value, lowColour: .systemGreen)
+    }
+
+    static func sparklineColour(for row: MetricChartRow, value: Double) -> NSColor {
+        thresholdColour(for: row, value: value, lowColour: .controlAccentColor)
+    }
+
+    private static func thresholdColour(for row: MetricChartRow, value: Double, lowColour: NSColor) -> NSColor {
+        guard row.usesUtilisationThresholds, row.maximum > 0, value.isFinite else {
+            return .controlAccentColor
+        }
+        let percentage = value / row.maximum * 100
+        if percentage > 90 {
+            return .systemRed
+        }
+        if percentage >= 80 {
+            return .systemYellow
+        }
+        return lowColour
+    }
+
     public override func draw(_ dirtyRect: NSRect) {
         let labelAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
@@ -74,7 +96,7 @@ public final class MetricChartView: NSView, NSSecureCoding {
         if let current = row.current, row.maximum > 0 {
             let fraction = min(1, max(0, current / row.maximum))
             let fill = NSRect(x: gauge.minX, y: gauge.minY, width: gauge.width * CGFloat(fraction), height: gauge.height)
-            NSColor.controlAccentColor.setFill()
+            Self.gaugeColour(for: row, value: current).setFill()
             fill.fill()
         }
 
@@ -84,37 +106,49 @@ public final class MetricChartView: NSView, NSSecureCoding {
     private func drawSparkline(in rect: NSRect) {
         let values = row.samples
         guard !values.isEmpty, rect.width > 0, rect.height > 0 else { return }
-        NSColor.controlAccentColor.setStroke()
-        NSColor.controlAccentColor.setFill()
-
-        if values.count == 1 {
-            guard let value = values[0], row.maximum > 0 else { return }
+        let points = values.enumerated().compactMap { index, value -> (index: Int, position: NSPoint, value: Double)? in
+            guard let value, row.maximum > 0, value.isFinite else { return nil }
             let fraction = min(1, max(0, value / row.maximum))
-            let point = NSPoint(x: rect.midX, y: rect.minY + rect.height * CGFloat(fraction))
-            NSBezierPath(ovalIn: NSRect(x: point.x - 2, y: point.y - 2, width: 4, height: 4)).fill()
-            return
+            let x = values.count == 1
+                ? rect.midX
+                : rect.minX + rect.width * CGFloat(index) / CGFloat(values.count - 1)
+            return (
+                index,
+                NSPoint(x: x, y: rect.minY + rect.height * CGFloat(fraction)),
+                value
+            )
+        }
+        guard !points.isEmpty else { return }
+
+        if points.count > 1 {
+            let path = NSBezierPath()
+            path.lineWidth = 1.5
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            var previousIndex: Int?
+            for point in points {
+                if previousIndex == point.index - 1 {
+                    path.line(to: point.position)
+                } else {
+                    path.move(to: point.position)
+                }
+                previousIndex = point.index
+            }
+            NSColor.controlAccentColor.setStroke()
+            path.stroke()
         }
 
-        let path = NSBezierPath()
-        path.lineWidth = 1.5
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        var previousIndex: Int?
-        for (index, value) in values.enumerated() {
-            guard let value, row.maximum > 0 else {
-                previousIndex = nil
-                continue
-            }
-            let fraction = min(1, max(0, value / row.maximum))
-            let x = rect.minX + rect.width * CGFloat(index) / CGFloat(values.count - 1)
-            let point = NSPoint(x: x, y: rect.minY + rect.height * CGFloat(fraction))
-            if previousIndex == index - 1 {
-                path.line(to: point)
-            } else {
-                path.move(to: point)
-            }
-            previousIndex = index
+        // A single path cannot represent different threshold colours at
+        // different samples. Keep the connecting geometry neutral and draw
+        // each available point with the colour of its own value.
+        for point in points {
+            Self.sparklineColour(for: row, value: point.value).setFill()
+            NSBezierPath(ovalIn: NSRect(
+                x: point.position.x - 2,
+                y: point.position.y - 2,
+                width: 4,
+                height: 4
+            )).fill()
         }
-        path.stroke()
     }
 }
