@@ -16,7 +16,7 @@ open .build/release/SpinloopDesktop.app
 
 ### Follow engine logs
 
-Choose **View Logs…** for an engine, then enable **Follow Logs**. New output appears once per second and the window scrolls to the latest line. **Refresh** stays available whenever following is off—no background polling unless you ask for it.
+Choose **View Logs…** for an engine, then select the **Follow Logs** checkbox. The window immediately scrolls to the latest line, then appends new output once per second. **Refresh** stays available whenever following is off—no background polling unless you ask for it.
 
 The app bundle is menu-bar-only (`LSUIElement=true`) and uses a Spinloop template icon. See the [macOS app guide](macos/README.md) for installation, launchd configuration, automatic daemon startup retries, status/metrics and log-following behaviour, and stop confirmation details.
 

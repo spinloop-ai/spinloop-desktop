@@ -19,7 +19,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
     private let openWindow: ((NSWindow) -> Void)?
     private let windowPresentation: WindowPresentation
     private let followingIntervalNanoseconds: UInt64
-    private let scrollToEnd: (() -> Void)?
+    private let scrollObserver: (() -> Void)?
     private var textView: NSTextView?
     private var loadTask: Task<Void, Never>?
     private var followTask: Task<Void, Never>?
@@ -38,7 +38,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         self.openWindow = openWindow
         self.windowPresentation = windowPresentation ?? WindowPresentation()
         self.followingIntervalNanoseconds = followingIntervalNanoseconds
-        self.scrollToEnd = scrollToEnd
+        self.scrollObserver = scrollToEnd
         super.init()
     }
 
@@ -84,6 +84,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         } else {
             isFollowing = true
             updateControls()
+            scrollToEnd()
             startFollowing()
         }
     }
@@ -126,11 +127,13 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
             refresh.autoresizingMask = [.minYMargin]
             window.contentView?.addSubview(refresh)
 
-            let follow = NSButton(frame: NSRect(x: 130, y: 20, width: 120, height: 32))
-            follow.title = "Follow Logs"
-            follow.setButtonType(.toggle)
-            follow.target = self
-            follow.action = #selector(followItem(_:))
+            let follow = NSButton(
+                checkboxWithTitle: "Follow Logs",
+                target: self,
+                action: #selector(followItem(_:))
+            )
+            follow.frame = NSRect(x: 130, y: 20, width: 140, height: 32)
+            follow.bezelStyle = .regularSquare
             follow.autoresizingMask = [.minYMargin]
             window.contentView?.addSubview(follow)
 
@@ -245,14 +248,25 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         }
 
         let replacesContent = response.staleOffset == true || !hasAppendBaseline
-        if replacesContent {
-            logText = response.content
-        } else if !response.content.isEmpty {
-            logText += response.content
-        }
         nextOffset = response.nextOffset
         hasAppendBaseline = true
-        updateText(shouldScroll: replacesContent || !response.content.isEmpty)
+        if replacesContent {
+            logText = response.content
+            updateText(shouldScroll: true)
+        } else if !response.content.isEmpty {
+            appendText(response.content)
+        }
+    }
+
+    private func appendText(_ content: String) {
+        logText += content
+        guard let textView else { return }
+        let attributedContent = NSAttributedString(
+            string: content,
+            attributes: textView.typingAttributes
+        )
+        textView.textStorage?.append(attributedContent)
+        scrollToEnd()
     }
 
     private func applyError(_ error: Error) {
@@ -276,13 +290,22 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
     }
 
     private func updateText(shouldScroll: Bool = false) {
-        textView?.string = logText
-        guard shouldScroll else { return }
-        if let scrollToEnd {
-            scrollToEnd()
-        } else {
-            textView?.scrollToEndOfDocument(nil)
+        guard let textView else { return }
+        if textView.string != logText {
+            textView.string = logText
         }
+        guard shouldScroll else { return }
+        scrollToEnd()
+    }
+
+    private func scrollToEnd() {
+        guard let textView else { return }
+        if let textContainer = textView.textContainer {
+            textView.layoutManager?.ensureLayout(for: textContainer)
+        }
+        let end = NSRange(location: textView.string.utf16.count, length: 0)
+        textView.scrollRangeToVisible(end)
+        scrollObserver?()
     }
 
     private static func sanitisedError(_ error: Error) -> String {

@@ -32,6 +32,16 @@ struct LogWindowControllerTests {
         }
     }
 
+    private func scrollView(for controller: LogWindowController) throws -> NSScrollView {
+        let contentView = try #require(controller.window?.contentView)
+        return try #require(contentView.subviews.compactMap { $0 as? NSScrollView }.first)
+    }
+
+    private func textView(for controller: LogWindowController) throws -> NSTextView {
+        let scrollView = try scrollView(for: controller)
+        return try #require(scrollView.documentView as? NSTextView)
+    }
+
     @Test func testShowDisplaysLogForNonRunningInstance() async {
         let client = FakeDaemonClient()
         client.logResponse = LogsResponse(content: "crash-output", nextOffset: 12, size: 12)
@@ -115,6 +125,7 @@ struct LogWindowControllerTests {
         await controller.show(instanceId: "engine-1").value
 
         #expect(controller.followButton?.title == "Follow Logs")
+        #expect(controller.followButton?.bezelStyle == .regularSquare)
         #expect(controller.followButton?.state == .off)
         #expect(controller.refreshButton?.isEnabled == true)
 
@@ -131,6 +142,103 @@ struct LogWindowControllerTests {
         #expect(!controller.isFollowing)
         #expect(controller.followButton?.state == .off)
         #expect(controller.refreshButton?.isEnabled == true)
+    }
+
+    @Test func testEnablingFollowScrollsRealTextViewToEnd() async throws {
+        let content = (1...200).map { "line \($0)" }.joined(separator: "\n")
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(
+            content: content,
+            nextOffset: Int64(content.utf8.count),
+            size: Int64(content.utf8.count)
+        )
+        var scrollCount = 0
+        let controller = makeController(client, scrollToEnd: { scrollCount += 1 })
+        await controller.show(instanceId: "engine-1").value
+        let scrollView = try scrollView(for: controller)
+        let textView = try textView(for: controller)
+        if let textContainer = textView.textContainer {
+            textView.layoutManager?.ensureLayout(for: textContainer)
+        }
+        #expect(textView.bounds.height > scrollView.contentView.bounds.height)
+
+        controller.toggleFollowing()
+
+        #expect(scrollCount == 1)
+        #expect(abs(textView.visibleRect.maxY - textView.bounds.maxY) < 2)
+        controller.toggleFollowing()
+    }
+
+    @Test func testIncrementalAppendPreservesTextAttributes() async throws {
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(content: "first", nextOffset: 5, size: 5)
+        let controller = makeController(client, followingIntervalNanoseconds: 5_000_000)
+        await controller.show(instanceId: "engine-1").value
+        let textView = try textView(for: controller)
+        textView.textStorage?.addAttribute(
+            .backgroundColor,
+            value: NSColor.red,
+            range: NSRange(location: 0, length: 1)
+        )
+        var didAppend = false
+        client.logOffsetHandler = { _, offset in
+            if !didAppend {
+                didAppend = true
+                return LogsResponse(content: " more", nextOffset: offset + 5, size: offset + 5)
+            }
+            return LogsResponse(content: "", nextOffset: offset, size: offset)
+        }
+
+        controller.toggleFollowing()
+        await waitUntil { controller.logText == "first more" }
+        controller.toggleFollowing()
+
+        let attribute = textView.textStorage?.attribute(
+            .backgroundColor,
+            at: 0,
+            effectiveRange: nil
+        ) as? NSColor
+        #expect(attribute == NSColor.red)
+        #expect(textView.string == "first more")
+    }
+
+    @Test func testEmptyFollowResponsesPreserveTextAndScrollPosition() async throws {
+        let content = (1...100).map { "line \($0)" }.joined(separator: "\n")
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(
+            content: content,
+            nextOffset: Int64(content.utf8.count),
+            size: Int64(content.utf8.count)
+        )
+        let controller = makeController(client, followingIntervalNanoseconds: 5_000_000)
+        await controller.show(instanceId: "engine-1").value
+        let scrollView = try scrollView(for: controller)
+        let textView = try textView(for: controller)
+        textView.textStorage?.addAttribute(
+            .backgroundColor,
+            value: NSColor.red,
+            range: NSRange(location: 0, length: 1)
+        )
+        client.logOffsetHandler = { _, offset in
+            LogsResponse(content: "", nextOffset: offset, size: offset)
+        }
+
+        controller.toggleFollowing()
+        let settledOrigin = scrollView.contentView.bounds.origin
+        let settledVisibleRect = textView.visibleRect
+        await waitUntil { client.logOffsetRequests.count >= 2 }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        controller.toggleFollowing()
+
+        #expect(scrollView.contentView.bounds.origin == settledOrigin)
+        #expect(textView.visibleRect == settledVisibleRect)
+        #expect(textView.string == controller.logText)
+        let attribute = textView.textStorage?.attribute(
+            .backgroundColor,
+            at: 0,
+            effectiveRange: nil
+        ) as? NSColor
+        #expect(attribute == NSColor.red)
     }
 
     @Test func testFollowingAppendsWithSuccessiveOffsetsAndScrolls() async {
@@ -167,7 +275,7 @@ struct LogWindowControllerTests {
         #expect(controller.logText == "first two three")
         let offsets = client.logOffsetRequests.map { $0.offset }
         #expect(Array(offsets.prefix(3)) == [5, 9, 9])
-        #expect(scrollCount == 2, "empty responses must not scroll or change the text")
+        #expect(scrollCount == 3, "enabling and the two non-empty responses scroll; empty responses do not")
     }
 
     @Test func testFollowingReplacesStaleContentAndUsesNewOffset() async {
@@ -201,7 +309,7 @@ struct LogWindowControllerTests {
         #expect(controller.logText == "replacement")
         let offsets = client.logOffsetRequests.map { $0.offset }
         #expect(Array(offsets.prefix(2)) == [3, 11])
-        #expect(scrollCount == 1)
+        #expect(scrollCount == 2)
     }
 
     @Test func testFollowingEstablishesBaselineWhenCursorIsUnavailable() async {
@@ -225,7 +333,7 @@ struct LogWindowControllerTests {
 
         #expect(controller.logText == "recovered")
         #expect(client.logRequests.count - client.logOffsetRequests.count == 2)
-        #expect(scrollCount == 1)
+        #expect(scrollCount == 2)
     }
 
     @Test func testFollowingDoesNotOverlapSlowRequests() async {
