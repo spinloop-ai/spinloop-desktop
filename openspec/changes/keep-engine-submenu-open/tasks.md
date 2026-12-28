@@ -14,11 +14,11 @@
 - [x] 2.5 Verify the menu omits dead rows and defers row-availability changes while open, and update `macos/README.md`
 - [x] 2.6 Emit only available supplementary text and remove chart-backed resource strings; verify unavailable values and named GPUs produce no duplicate text rows
 - [x] 2.7 Update menu regressions and `macos/README.md` for the simplified supplementary presentation; verify available zero values remain visible
-- [ ] 2.8 Remove the opaque chart background fill and update `macos/README.md`; verify an untouched rendered pixel is transparent and existing chart content tests still pass
+- [x] 2.8 Remove the opaque chart background fill and update `macos/README.md`; verify an untouched rendered pixel is transparent and existing chart content tests still pass
 
 ## 3. Integration verification
 
-- [ ] 3.1 Run the full Swift test suite and strict OpenSpec validation; verify all tests and validation pass
+- [x] 3.1 Run the full Swift test suite and strict OpenSpec validation; verify all tests and validation pass
 
 ## Workflow follow-up
 

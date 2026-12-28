@@ -56,6 +56,35 @@ struct MetricChartViewTests {
         #expect(view.needsDisplay)
     }
 
+    @Test func testChartViewPreservesTransparentBackground() throws {
+        let row = MetricChartRow(
+            label: "CPU",
+            current: 50,
+            currentText: "50%",
+            samples: [],
+            maximum: 100,
+            unit: .percent
+        )
+        let view = MetricChartView(frame: NSRect(x: 0, y: 0, width: 360, height: 54), row: row)
+        let window = NSWindow(
+            contentRect: view.bounds,
+            styleMask: [],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView?.addSubview(view)
+        let image = NSImage(size: view.bounds.size)
+
+        image.lockFocus()
+        view.draw(view.bounds)
+        image.unlockFocus()
+
+        let data = try #require(image.tiffRepresentation)
+        let bitmap = try #require(NSBitmapImageRep(data: data))
+        let corner = try #require(bitmap.colorAt(x: 0, y: 0))
+        #expect(corner.alphaComponent == 0)
+    }
+
     @Test func testChartViewArchivesAndRestoresItsRow() throws {
         let row = MetricChartRow(
             label: "CPU",

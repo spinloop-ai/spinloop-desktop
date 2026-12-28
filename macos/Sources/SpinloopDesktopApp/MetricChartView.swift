@@ -51,9 +51,6 @@ public final class MetricChartView: NSView, NSSecureCoding {
     }
 
     public override func draw(_ dirtyRect: NSRect) {
-        NSColor.controlBackgroundColor.setFill()
-        bounds.fill()
-
         let labelAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
             .foregroundColor: NSColor.labelColor
