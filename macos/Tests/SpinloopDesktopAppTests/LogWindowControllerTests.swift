@@ -60,6 +60,55 @@ struct LogWindowControllerTests {
         #expect(client.logRequests.count == 2, "refresh must not start a polling task")
     }
 
+    @Test func testCancelledLoadDoesNotShowFailure() async {
+        let client = FakeDaemonClient()
+        client.logHandler = { _ in throw CancellationError() }
+        let controller = makeController(client)
+
+        await controller.show(instanceId: "engine-1").value
+
+        #expect(controller.errorMessage == nil)
+        #expect(controller.logText == "Loading logs…")
+    }
+
+    @Test func testBlankInstanceDisablesLogControls() async {
+        let client = FakeDaemonClient()
+        let controller = makeController(client)
+
+        await controller.show(instanceId: " ").value
+        await controller.refresh().value
+        controller.toggleFollowing()
+
+        #expect(controller.currentInstanceID == nil)
+        #expect(controller.logText == "No engine instance selected.")
+        #expect(controller.window?.title == "Engine logs")
+        #expect(controller.followButton?.isEnabled == false)
+        #expect(!controller.isFollowing)
+        #expect(client.logRequests.isEmpty)
+    }
+
+    @Test func testWindowButtonsInvokeRefreshAndFollowActions() async {
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(content: "first", nextOffset: 5, size: 5)
+        let controller = makeController(client)
+        await controller.show(instanceId: "engine-1").value
+        client.logResponse = LogsResponse(content: "second", nextOffset: 6, size: 6)
+
+        controller.refreshButton?.performClick(nil)
+        await waitUntil { controller.logText == "second" }
+
+        #expect(controller.logText == "second")
+        #expect(client.logRequests == ["engine-1", "engine-1"])
+
+        controller.followButton?.performClick(nil)
+        #expect(controller.isFollowing)
+        #expect(controller.refreshButton?.isEnabled == false)
+
+        controller.followButton?.performClick(nil)
+        #expect(!controller.isFollowing)
+        #expect(controller.refreshButton?.isEnabled == true)
+    }
+
     @Test func testFollowToggleDisablesAndGuardsRefresh() async {
         let client = FakeDaemonClient()
         let controller = makeController(client)
@@ -155,6 +204,52 @@ struct LogWindowControllerTests {
         #expect(scrollCount == 1)
     }
 
+    @Test func testFollowingEstablishesBaselineWhenCursorIsUnavailable() async {
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(content: "", nextOffset: 0, size: 0, missing: true)
+        var scrollCount = 0
+        let controller = makeController(
+            client,
+            followingIntervalNanoseconds: 5_000_000,
+            scrollToEnd: { scrollCount += 1 }
+        )
+        await controller.show(instanceId: "engine-1").value
+        client.logResponse = LogsResponse(content: "recovered", nextOffset: 8, size: 8)
+        client.logOffsetHandler = { _, offset in
+            LogsResponse(content: "", nextOffset: offset, size: offset)
+        }
+
+        controller.toggleFollowing()
+        await waitUntil { controller.logText == "recovered" }
+        controller.toggleFollowing()
+
+        #expect(controller.logText == "recovered")
+        #expect(client.logRequests.count - client.logOffsetRequests.count == 2)
+        #expect(scrollCount == 1)
+    }
+
+    @Test func testFollowingDoesNotOverlapSlowRequests() async {
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(content: "first", nextOffset: 5, size: 5)
+        let controller = makeController(client, followingIntervalNanoseconds: 1_000_000)
+        await controller.show(instanceId: "engine-1").value
+        var activeRequests = 0
+        var maximumActiveRequests = 0
+        client.logOffsetHandler = { _, offset in
+            activeRequests += 1
+            maximumActiveRequests = max(maximumActiveRequests, activeRequests)
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            activeRequests -= 1
+            return LogsResponse(content: "", nextOffset: offset, size: offset)
+        }
+
+        controller.toggleFollowing()
+        await waitUntil { client.logOffsetRequests.count >= 3 }
+        controller.toggleFollowing()
+
+        #expect(maximumActiveRequests == 1)
+    }
+
     @Test func testDisablingFollowingStopsRequestsAndRestoresRefresh() async {
         let client = FakeDaemonClient()
         client.logResponse = LogsResponse(content: "first", nextOffset: 5, size: 5)
@@ -221,6 +316,56 @@ struct LogWindowControllerTests {
         #expect(client.logOffsetRequests.count == requestCount)
     }
 
+    @Test func testNewSelectionIgnoresLateFullFollowResponse() async {
+        let client = FakeDaemonClient()
+        var oldLoads = 0
+        client.logHandler = { id in
+            if id == "old" {
+                oldLoads += 1
+                if oldLoads > 1 {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    return LogsResponse(content: "old-late", nextOffset: 8, size: 8)
+                }
+                return LogsResponse(content: "", nextOffset: 0, size: 0, missing: true)
+            }
+            return LogsResponse(content: "new", nextOffset: 3, size: 3)
+        }
+        let controller = makeController(client, followingIntervalNanoseconds: 5_000_000)
+        await controller.show(instanceId: "old").value
+
+        controller.toggleFollowing()
+        await waitUntil { oldLoads >= 2 }
+        await controller.show(instanceId: "new").value
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        #expect(controller.logText == "new")
+        #expect(controller.errorMessage == nil)
+        #expect(!controller.isFollowing)
+        #expect(oldLoads == 2)
+    }
+
+    @Test func testNewSelectionIgnoresLateFollowFailure() async {
+        let client = FakeDaemonClient()
+        client.logHandler = { id in
+            LogsResponse(content: id, nextOffset: 3, size: 3)
+        }
+        client.logOffsetHandler = { _, _ in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            throw LogFailure(message: "late-follow-secret")
+        }
+        let controller = makeController(client, followingIntervalNanoseconds: 5_000_000)
+        await controller.show(instanceId: "old").value
+
+        controller.toggleFollowing()
+        await waitUntil { !client.logOffsetRequests.isEmpty }
+        await controller.show(instanceId: "new").value
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        #expect(controller.logText == "new")
+        #expect(controller.errorMessage == nil)
+        #expect(controller.logText.contains("late-follow-secret") == false)
+    }
+
     @Test func testMissingLogStopsFollowing() async {
         let client = FakeDaemonClient()
         client.logResponse = LogsResponse(content: "first", nextOffset: 5, size: 5)
@@ -240,6 +385,22 @@ struct LogWindowControllerTests {
         #expect(client.logOffsetRequests.count == requestCount)
     }
 
+    @Test func testMissingLogDuringFullFollowRequestStopsFollowing() async {
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(content: "", nextOffset: 0, size: 0, missing: true)
+        let controller = makeController(client, followingIntervalNanoseconds: 5_000_000)
+        await controller.show(instanceId: "engine-1").value
+
+        controller.toggleFollowing()
+        await waitUntil { !controller.isFollowing && client.logRequests.count >= 2 }
+
+        #expect(controller.missingLog)
+        #expect(controller.logText.contains("No log exists"))
+        #expect(controller.refreshButton?.isEnabled == true)
+        #expect(client.logOffsetRequests.isEmpty)
+        #expect(client.logRequests.count == 2)
+    }
+
     @Test func testFollowFailureStopsWithSanitisedMessage() async {
         let client = FakeDaemonClient()
         client.logResponse = LogsResponse(content: "first", nextOffset: 5, size: 5)
@@ -257,6 +418,21 @@ struct LogWindowControllerTests {
         #expect(controller.logText.contains(secret) == false)
         #expect(controller.refreshButton?.isEnabled == true)
         #expect(client.logOffsetRequests.count == requestCount)
+    }
+
+    @Test func testFollowCancellationRestoresManualControl() async {
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(content: "first", nextOffset: 5, size: 5)
+        let controller = makeController(client, followingIntervalNanoseconds: 5_000_000)
+        await controller.show(instanceId: "engine-1").value
+        client.logOffsetHandler = { _, _ in throw CancellationError() }
+
+        controller.toggleFollowing()
+        await waitUntil { !controller.isFollowing && !client.logOffsetRequests.isEmpty }
+
+        #expect(controller.logText == "first")
+        #expect(controller.errorMessage == nil)
+        #expect(controller.refreshButton?.isEnabled == true)
     }
 
     @Test func testMissingLogHasDistinctMessage() async {
@@ -281,6 +457,19 @@ struct LogWindowControllerTests {
         #expect(controller.errorMessage == DaemonClientError.transportFailure.localizedDescription)
         #expect(controller.logText.contains(secret) == false)
         #expect(controller.window?.title.contains(secret) != true)
+    }
+
+    @Test func testDaemonFailureUsesSafeLocalizedDiagnostic() async {
+        let client = FakeDaemonClient()
+        let secret = "daemon-response-secret"
+        client.logError = DaemonClientError.httpStatus(503, secret)
+        let controller = makeController(client)
+
+        await controller.show(instanceId: "engine-1").value
+
+        #expect(controller.errorMessage == DaemonClientError.httpStatus(503, "").localizedDescription)
+        #expect(controller.logText.contains("503"))
+        #expect(controller.logText.contains(secret) == false)
     }
 
     @Test func testNewSelectionIgnoresLateResponse() async {

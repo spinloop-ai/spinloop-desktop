@@ -182,7 +182,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         guard let id = currentInstanceID else { return }
         followTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                let interval = self?.followingIntervalNanoseconds ?? 1_000_000_000
+                guard let interval = self?.followingIntervalNanoseconds else { break }
                 try? await Task.sleep(nanoseconds: interval)
                 guard !Task.isCancelled, let self else { break }
                 guard current == self.generation, self.isFollowing else { break }
@@ -205,6 +205,8 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
                         }
                     }
                 } catch is CancellationError {
+                    guard current == self.generation, !Task.isCancelled else { break }
+                    self.stopFollowing()
                     break
                 } catch {
                     guard current == self.generation, !Task.isCancelled else { break }
@@ -257,8 +259,9 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         missingLog = false
         nextOffset = nil
         hasAppendBaseline = false
-        errorMessage = Self.sanitisedError(error)
-        logText = errorMessage ?? DaemonClientError.transportFailure.localizedDescription
+        let message = Self.sanitisedError(error)
+        errorMessage = message
+        logText = message
         updateText()
     }
 

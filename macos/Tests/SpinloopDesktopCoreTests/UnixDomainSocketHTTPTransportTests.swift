@@ -327,6 +327,9 @@ struct UnixDomainSocketHTTPTransportTests {
             if request.hasPrefix("GET /v1/engines/one/metrics ") {
                 return response(#"{"state":"stopped"}"#)
             }
+            if request.hasPrefix("GET /v1/engines/one/logs?offset=3 ") {
+                return response(#"{"content":" appended","nextOffset":11,"size":11}"#)
+            }
             if request.hasPrefix("GET /v1/engines/one/logs ") {
                 return response(#"{"content":"log","nextOffset":3,"size":3}"#)
             }
@@ -360,12 +363,15 @@ struct UnixDomainSocketHTTPTransportTests {
         _ = try await client.status(instanceId: "one")
         _ = try await client.metrics(instanceId: "one")
         _ = try await client.logs(instanceId: "one")
+        let incrementalLogs = try await client.logs(instanceId: "one", offset: 3)
         _ = try await client.aliasMetadata(alias: "foo")
         _ = try await client.startAlias(alias: "foo")
         try await client.stop(StopRequest(instanceId: "one"))
 
         #expect(client.baseURL == URL(string: "http://localhost")!)
-        #expect(server.requests.count == 7)
+        #expect(incrementalLogs.content == " appended")
+        #expect(server.requests.count == 8)
+        #expect(server.requests.contains { $0.hasPrefix("GET /v1/engines/one/logs?offset=3 ") })
         #expect(server.requests.allSatisfy { $0.contains("authorization: Bearer secret") })
     }
 
