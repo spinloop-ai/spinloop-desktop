@@ -14,7 +14,7 @@ swift test
 open .build/release/SpinloopDesktop.app
 ```
 
-The app bundle is menu-bar-only (`LSUIElement=true`) and uses a Spinloop template icon. See the [macOS app guide](macos/README.md) for installation, launchd configuration, status/metrics behaviour, and stop confirmation details.
+The app bundle is menu-bar-only (`LSUIElement=true`) and uses a Spinloop template icon. See the [macOS app guide](macos/README.md) for installation, launchd configuration, automatic daemon startup retries, status/metrics behaviour, and stop confirmation details.
 
 ## OpenSpec development
 
