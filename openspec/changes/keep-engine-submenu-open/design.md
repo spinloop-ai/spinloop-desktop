@@ -9,6 +9,7 @@
 **Goals:**
 
 - Update existing engine statistics on every changed poll while preserving menu, submenu, item, and chart-view identities.
+- Omit chart rows with no current value and no non-nil history sample while retaining history-only rows.
 - Keep structural and non-engine presentation changes deferred until all open menus close.
 - Retain the existing polling interval, daemon requests, and nested-menu callback tracking.
 
@@ -18,6 +19,10 @@
 - No changes to daemon APIs, authentication, engine actions, or window presentation.
 
 ## Decisions
+
+### Filter unavailable rows at the presentation boundary
+
+`MetricChartPresentation.rows` will return only rows with a current value or at least one non-nil history sample. This removes dead CPU, memory, GPU, Speed, and Prompt rows consistently from snapshots and rebuilt menus. History-only rows remain available for stopped engines, and textual metric lines are unchanged. A row appearing or disappearing changes chart labels and therefore follows the existing structural deferral path rather than mutating an open menu.
 
 ### Separate live engine values from menu structure
 
@@ -46,4 +51,4 @@ Keep the set of open menu object identities and the Engines/Aliases delegates fr
 
 ## Migration Plan
 
-No persisted state or API migration is required. The next app build keeps the five-second polling and open-submenu identity guarantees while refreshing visible statistics in place. Rollback restores the previous controller and chart view.
+No persisted state or API migration is required. The next app build keeps the five-second polling and open-submenu identity guarantees, refreshes visible statistics in place, and omits completely unavailable chart rows. Rollback restores the previous presentation and controller.

@@ -10,10 +10,12 @@
 - [x] 2.1 Update existing engine text and chart items in place when only live values change; verify uptime, identity, CPU/memory/GPU, and other metrics refresh while menu, submenu, item, and view identities remain unchanged
 - [x] 2.2 Add chart-row updating with tooltip and redraw invalidation, and update `macos/README.md`; verify the chart-view test and documented live behaviour
 - [x] 2.3 Preserve deferred structural updates and nested-menu guarding; verify regressions cover row/engine/alias changes and a submenu closing before its parent
+- [ ] 2.4 Omit chart rows with no current value or non-nil history sample; verify empty, partially missing, and history-only presentation tests
+- [ ] 2.5 Verify the menu omits dead rows and defers row-availability changes while open, and update `macos/README.md`
 
 ## 3. Integration verification
 
-- [x] 3.1 Run the full Swift test suite and strict OpenSpec validation; verify all tests and validation pass
+- [ ] 3.1 Run the full Swift test suite and strict OpenSpec validation; verify all tests and validation pass
 
 ## Workflow follow-up
 

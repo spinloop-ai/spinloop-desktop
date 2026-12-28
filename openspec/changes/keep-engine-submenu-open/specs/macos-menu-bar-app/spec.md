@@ -2,6 +2,23 @@
 
 ## MODIFIED Requirements
 
+### Requirement: Engine submenu presents inline metrics charts
+For each engine, the submenu SHALL present available current gauges and retained-history sparklines for CPU, memory, GPU, generation speed, and prompt progress. A row with neither a current value nor any non-nil history sample SHALL be omitted. Partially missing values SHALL remain unavailable or gaps, never zero.
+
+#### Scenario: Current values and retained history are shown
+- **WHEN** metrics contain current figures and retained history
+- **THEN** the engine entry shows the current gauges and inline sparklines for each available series
+
+#### Scenario: Missing metrics do not become zero
+- **WHEN** a row has no current value and no non-nil history samples
+- **THEN** the row is omitted rather than shown as zero or a dead unavailable row
+- **AND** when only some values or samples are missing
+- **THEN** the remaining values stay unavailable or gaps, never zero
+
+#### Scenario: Stopped engine retains its history
+- **WHEN** a stopped engine has no current resource figures but supplies retained history
+- **THEN** history rows remain visible and rows without current or historical data are omitted
+
 ### Requirement: Stable menu during daemon polling
 The application SHALL continue polling the daemon. An unchanged poll SHALL NOT rebuild menu items or submenus. While any menu is open, changed values in existing engine statistic items SHALL update in place without replacing those items or their submenu. Structural or other presentation changes SHALL be deferred until all open menus close, then rendered from the latest state.
 
