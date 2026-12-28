@@ -165,11 +165,15 @@ public final class DaemonProcessController: @unchecked Sendable {
     private let readinessIntervalNanoseconds: UInt64
     private let terminationTimeout: TimeInterval
     private let terminationPollIntervalNanoseconds: UInt64
+    private let startupRetryTimeoutNanoseconds: UInt64
+    private let startupInitialBackoffNanoseconds: UInt64
+    private let monotonicNow: @Sendable () -> UInt64
+    private let sleep: @Sendable (UInt64) async throws -> Void
     private var process: (any DaemonProcess)?
     private var ownedProcessIdentifier: Int32?
     private var monitor: Task<Void, Never>?
 
-    public init(
+    public convenience init(
         launcher: (any DaemonProcessLaunching)? = nil,
         readinessProbe: ((String) async throws -> Bool)? = nil,
         readinessTimeout: TimeInterval = 5,
@@ -177,12 +181,42 @@ public final class DaemonProcessController: @unchecked Sendable {
         terminationTimeout: TimeInterval = 2,
         terminationPollIntervalNanoseconds: UInt64 = 20_000_000
     ) {
+        self.init(
+            launcher: launcher,
+            readinessProbe: readinessProbe,
+            readinessTimeout: readinessTimeout,
+            readinessIntervalNanoseconds: readinessIntervalNanoseconds,
+            terminationTimeout: terminationTimeout,
+            terminationPollIntervalNanoseconds: terminationPollIntervalNanoseconds,
+            startupRetryTimeoutNanoseconds: 30_000_000_000,
+            startupInitialBackoffNanoseconds: 250_000_000
+        )
+    }
+
+    init(
+        launcher: (any DaemonProcessLaunching)? = nil,
+        readinessProbe: ((String) async throws -> Bool)? = nil,
+        readinessTimeout: TimeInterval = 5,
+        readinessIntervalNanoseconds: UInt64 = 50_000_000,
+        terminationTimeout: TimeInterval = 2,
+        terminationPollIntervalNanoseconds: UInt64 = 20_000_000,
+        startupRetryTimeoutNanoseconds: UInt64,
+        startupInitialBackoffNanoseconds: UInt64,
+        monotonicNow: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        sleep: @escaping @Sendable (UInt64) async throws -> Void = { nanoseconds in
+            try await Task.sleep(nanoseconds: nanoseconds)
+        }
+    ) {
         self.launcher = launcher ?? FoundationDaemonProcessLauncher()
         self.readinessProbe = readinessProbe ?? Self.probeReadiness
         self.readinessTimeout = readinessTimeout
         self.readinessIntervalNanoseconds = readinessIntervalNanoseconds
         self.terminationTimeout = terminationTimeout
         self.terminationPollIntervalNanoseconds = terminationPollIntervalNanoseconds
+        self.startupRetryTimeoutNanoseconds = startupRetryTimeoutNanoseconds
+        self.startupInitialBackoffNanoseconds = startupInitialBackoffNanoseconds
+        self.monotonicNow = monotonicNow
+        self.sleep = sleep
     }
 
     deinit {
@@ -212,30 +246,77 @@ public final class DaemonProcessController: @unchecked Sendable {
         }
 
         state = .starting
-        var launched: (any DaemonProcess)?
+        let retryDeadline = makeDeadline(startupRetryTimeoutNanoseconds)
+        let readinessTimeoutNanoseconds = UInt64(max(0, readinessTimeout * 1_000_000_000))
+        var backoffNanoseconds = max(1, startupInitialBackoffNanoseconds)
+        var attempt = 0
+        var childEnvironment = environment
+        childEnvironment["SPINLOOP_CONFIG_DIR"] = connection.configurationDirectory
+
         do {
-            var childEnvironment = environment
-            childEnvironment["SPINLOOP_CONFIG_DIR"] = connection.configurationDirectory
-            let child = try launcher.launch(
-                executableURL: URL(fileURLWithPath: executable),
-                arguments: ["daemon", "--api-socket", connection.socketPath],
-                environment: childEnvironment
-            )
-            launched = child
-            process = child
-            processIdentifier = child.processIdentifier
-            ownedProcessIdentifier = child.processIdentifier
-            try await waitForReadiness(child: child, socketPath: connection.socketPath)
-            guard process === child, state == .starting, !Task.isCancelled else {
-                throw CancellationError()
+            while true {
+                try Task.checkCancellation()
+                guard remainingTime(until: retryDeadline) > 0 else {
+                    throw DaemonProcessError.startupFailed
+                }
+                if attempt > 0,
+                   FileManager.default.fileExists(atPath: connection.socketPath) {
+                    throw DaemonProcessError.socketAlreadyExists
+                }
+                attempt += 1
+
+                var launched: (any DaemonProcess)?
+                do {
+                    let child = try launcher.launch(
+                        executableURL: URL(fileURLWithPath: executable),
+                        arguments: ["daemon", "--api-socket", connection.socketPath],
+                        environment: childEnvironment
+                    )
+                    launched = child
+                    process = child
+                    processIdentifier = child.processIdentifier
+                    ownedProcessIdentifier = child.processIdentifier
+                    let readinessDeadline = min(
+                        retryDeadline,
+                        makeDeadline(readinessTimeoutNanoseconds)
+                    )
+                    try await waitForReadiness(
+                        child: child,
+                        socketPath: connection.socketPath,
+                        deadline: readinessDeadline
+                    )
+                    try Task.checkCancellation()
+                    guard process === child, state == .starting else {
+                        throw CancellationError()
+                    }
+                    guard remainingTime(until: retryDeadline) > 0 else {
+                        throw DaemonProcessError.startupFailed
+                    }
+                    state = .running
+                    startMonitor(for: child)
+                    return
+                } catch {
+                    if let child = launched {
+                        await cleanupFailedAttempt(child)
+                    }
+                    if error is CancellationError { throw error }
+                    if let processError = error as? DaemonProcessError,
+                       processError != .startupFailed {
+                        throw processError
+                    }
+                    if FileManager.default.fileExists(atPath: connection.socketPath) {
+                        throw DaemonProcessError.socketAlreadyExists
+                    }
+
+                    let remaining = remainingTime(until: retryDeadline)
+                    guard remaining > 0 else { throw DaemonProcessError.startupFailed }
+                    try await sleep(min(backoffNanoseconds, remaining))
+                    backoffNanoseconds = backoffNanoseconds > UInt64.max / 2
+                        ? UInt64.max
+                        : backoffNanoseconds * 2
+                }
             }
-            state = .running
-            startMonitor(for: child)
         } catch {
-            if let child = launched, child.isRunning {
-                child.terminate()
-                _ = await Task.detached { child.waitUntilExit() }.value
-            }
             process = nil
             processIdentifier = nil
             ownedProcessIdentifier = nil
@@ -294,28 +375,64 @@ public final class DaemonProcessController: @unchecked Sendable {
         }
     }
 
-    private func clearOwnership(of child: any DaemonProcess) {
+    private func cleanupFailedAttempt(_ child: any DaemonProcess) async {
+        if child.isRunning {
+            child.terminate()
+            _ = await Task.detached { child.waitUntilExit() }.value
+        }
+        clearAttemptOwnership(of: child)
+    }
+
+    private func clearAttemptOwnership(of child: any DaemonProcess) {
         guard process === child else { return }
         process = nil
         processIdentifier = nil
         ownedProcessIdentifier = nil
+    }
+
+    private func clearOwnership(of child: any DaemonProcess) {
+        guard process === child else { return }
+        clearAttemptOwnership(of: child)
         state = .idle
     }
 
-    private func waitForReadiness(child: any DaemonProcess, socketPath: String) async throws {
-        let deadline = Date().addingTimeInterval(readinessTimeout)
-        while Date() < deadline {
-            if Task.isCancelled { throw CancellationError() }
+    private func makeDeadline(_ durationNanoseconds: UInt64) -> UInt64 {
+        let (deadline, overflow) = monotonicNow().addingReportingOverflow(durationNanoseconds)
+        return overflow ? UInt64.max : deadline
+    }
+
+    private func remainingTime(until deadline: UInt64) -> UInt64 {
+        let now = monotonicNow()
+        return now < deadline ? deadline - now : 0
+    }
+
+    private func waitForReadiness(
+        child: any DaemonProcess,
+        socketPath: String,
+        deadline: UInt64
+    ) async throws {
+        while monotonicNow() < deadline {
+            try Task.checkCancellation()
             guard child.isRunning else { throw DaemonProcessError.startupFailed }
+            var isReady = false
             do {
-                if try await readinessProbe(socketPath) { return }
+                isReady = try await readinessProbe(socketPath)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 // A daemon requiring authentication can still return an HTTP
                 // response; the production probe treats any response as ready.
             }
-            try await Task.sleep(nanoseconds: readinessIntervalNanoseconds)
+            if isReady {
+                guard monotonicNow() < deadline else {
+                    throw DaemonProcessError.startupFailed
+                }
+                return
+            }
+
+            let remaining = remainingTime(until: deadline)
+            guard remaining > 0 else { break }
+            try await sleep(min(max(1, readinessIntervalNanoseconds), remaining))
         }
         throw DaemonProcessError.startupFailed
     }

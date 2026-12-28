@@ -311,6 +311,31 @@ struct MenuBarControllerTests {
         #expect(client.stopRequests.isEmpty)
     }
 
+    @Test func testStartSpinloopFailureDoesNotActivateUDS() async throws {
+        let socketPath = "/tmp/spinloop-test/\(UUID().uuidString)/daemon.sock"
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/spinloop-test",
+            cliPath: "/bin/echo",
+            socketPath: socketPath,
+            endpoint: .unix(socketPath: socketPath)
+        )
+        let lifecycle = FakeDaemonProcessController()
+        lifecycle.startError = DaemonProcessError.startupFailed
+        let (controller, client, defaults) = makeController(
+            connection: connection,
+            daemonProcessController: lifecycle
+        )
+
+        await controller.startSpinloop().value
+
+        #expect(lifecycle.startConnections.count == 1)
+        #expect(lifecycle.state == .idle)
+        #expect(controller.isDaemonConnected == false)
+        #expect(defaults.object(forKey: AppSettings.daemonURLKey) == nil)
+        #expect(controller.errorMessage?.contains("The daemon did not start") == true)
+        #expect(client.pingCount == 0)
+    }
+
     @Test func testDaemonLifecycleMenuState() async throws {
         let socketPath = "/tmp/spinloop-test/daemon.sock"
         let connection = ResolvedDaemonConnection(
