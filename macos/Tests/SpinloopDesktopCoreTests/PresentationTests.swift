@@ -4,31 +4,32 @@ import Testing
 
 @Suite
 struct PresentationTests {
-    @Test func testMissingStatisticsAreUnavailableNotZero() {
+    @Test func testMissingSupplementaryStatisticsAreOmitted() {
         let instance = EngineInstance(instanceId: "one", state: .running)
         #expect(MenuPresentation.identity(instance) == MenuPresentation.unavailable)
         #expect(MenuPresentation.uptime(instance) == MenuPresentation.unavailable)
-        let lines = MenuPresentation.metricsLines(nil)
-        #expect(lines.contains("Metrics: Unavailable"))
-        let emptyMetrics = EngineMetrics()
-        let metricLines = MenuPresentation.metricsLines(emptyMetrics)
-        #expect(metricLines.contains("Speed: Unavailable"))
-        #expect(metricLines.contains("CPU: Unavailable"))
-        #expect(!metricLines.contains("Speed: 0.0 tokens/s"))
+        #expect(MenuPresentation.metricsLines(nil).isEmpty)
+        #expect(MenuPresentation.metricsLines(EngineMetrics()).isEmpty)
     }
 
-    @Test func testAvailableStatisticsAreFormatted() {
+    @Test func testAvailableSupplementaryStatisticsAreFormatted() {
         let instance = EngineInstance(instanceId: "one", state: .running, runner: "llamacpp", model: "org/model", uptimeSeconds: 65)
         let metrics = EngineMetrics(
-            tokens: TokenStats(running: 2, generationTokens: 100),
+            tokens: TokenStats(running: 0, generationTokens: 100),
+            gpus: [GpuStat(index: 0, name: "Apple M4", utilization: 90)],
             cpu: CpuStat(utilization: 25),
             memory: MemoryStat(total: 8 * 1024 * 1024 * 1024, used: 4 * 1024 * 1024 * 1024),
             speed: 12.5,
-            promptProgress: 40
+            promptProgress: 40,
+            promptEtaSeconds: 65
         )
+
+        let lines = MenuPresentation.metricsLines(metrics)
+
         #expect(MenuPresentation.identity(instance) == "org/model · llamacpp")
         #expect(MenuPresentation.uptime(instance) == "1m 05s")
-        #expect(MenuPresentation.metricsLines(metrics).contains("Speed: 12.5 tokens/s"))
-        #expect(MenuPresentation.metricsLines(metrics).contains("CPU: 25%"))
+        #expect(lines == ["ETA: 1m 05s", "Requests in flight: 0", "Generation tokens: 100"])
+        #expect(!lines.contains("Apple M4: 90%"))
+        #expect(!lines.contains { $0.hasPrefix("CPU:") || $0.hasPrefix("Speed:") })
     }
 }

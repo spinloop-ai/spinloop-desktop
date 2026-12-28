@@ -86,13 +86,9 @@ public enum MetricChartPresentation {
             unit: .tokensPerSecond
         ))
         rows.append(percentRow(label: "Prompt", current: metrics.promptProgress, samples: history.map { $0.prompt }))
-        return rows
-    }
-
-    /// Resource rows replace the corresponding textual lines in the menu;
-    /// token counters, ETA, and other status lines remain textual.
-    public static func isResourceMetricLine(_ line: String) -> Bool {
-        ["Speed:", "Prompt:", "CPU:", "Memory:", "GPU"].contains { line.hasPrefix($0) }
+        return rows.filter { row in
+            row.current != nil || row.samples.contains { sample in sample != nil }
+        }
     }
 
     private static func percentRow(label: String, current: Double?, samples: [Double?]) -> MetricChartRow {

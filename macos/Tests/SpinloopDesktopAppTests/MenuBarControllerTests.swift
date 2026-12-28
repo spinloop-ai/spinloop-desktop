@@ -928,7 +928,88 @@ struct MenuBarControllerTests {
         #expect(originalAliasesItem.submenu === originalAliasesMenu)
     }
 
-    @Test func testChangedMetricsDefersMenuRebuildUntilClose() async throws {
+    @Test func testChangedMetricsUpdateOpenSubmenuInPlace() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(
+            modelId: "old-model",
+            uptimeSeconds: 1,
+            tokens: TokenStats(running: 1, generationTokens: 10),
+            gpus: [GpuStat(index: 0, utilization: 10, memoryUsed: 1, memoryTotal: 10)],
+            cpu: CpuStat(utilization: 10),
+            memory: MemoryStat(total: 100, used: 10),
+            speed: 5,
+            promptProgress: 10,
+            promptEtaSeconds: 60
+        )
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalItems = controller.menu.items
+        let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+        let originalSubmenuItems = originalEnginesMenu.items
+        let originalChartViews = originalEnginesMenu.items.compactMap { $0.view as? MetricChartView }
+
+        controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalEnginesMenu)
+        client.metricsResponse = EngineMetrics(
+            modelId: "new-model",
+            uptimeSeconds: 2,
+            tokens: TokenStats(running: 3, generationTokens: 30),
+            gpus: [GpuStat(index: 0, utilization: 90, memoryUsed: 9, memoryTotal: 10)],
+            cpu: CpuStat(utilization: 90),
+            memory: MemoryStat(total: 100, used: 90),
+            speed: 10,
+            promptProgress: 90,
+            promptEtaSeconds: 30
+        )
+        await controller.refresh().value
+
+        #expect(controller.menu.items.count == originalItems.count)
+        for (current, original) in zip(controller.menu.items, originalItems) {
+            #expect(current === original)
+        }
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+        #expect(originalEnginesMenu.items.count == originalSubmenuItems.count)
+        for (current, original) in zip(originalEnginesMenu.items, originalSubmenuItems) {
+            #expect(current === original)
+        }
+        let titles = originalEnginesMenu.items.map(\.title)
+        #expect(titles.contains("Identity: new-model"))
+        #expect(titles.contains("Uptime: 2s"))
+        #expect(titles.contains("ETA: 30s"))
+        #expect(titles.contains("Requests in flight: 3"))
+        #expect(titles.contains("Generation tokens: 30"))
+
+        let updatedChartViews = originalEnginesMenu.items.compactMap { $0.view as? MetricChartView }
+        #expect(updatedChartViews.count == originalChartViews.count)
+        for originalView in originalChartViews {
+            let updatedView = try #require(updatedChartViews.first { $0.row.label == originalView.row.label })
+            #expect(updatedView === originalView)
+        }
+        #expect(updatedChartViews.contains { $0.row.label == "CPU" && $0.row.current == 90 && $0.toolTip == "CPU: 90%" })
+        #expect(updatedChartViews.contains { $0.row.label == "Memory" && $0.row.current == 90 })
+        #expect(updatedChartViews.contains { $0.row.label == "GPU 0" && $0.row.current == 90 })
+        #expect(updatedChartViews.contains { $0.row.label == "GPU 0 memory" && $0.row.current == 90 })
+        #expect(updatedChartViews.contains { $0.row.label == "Speed" && $0.row.current == 10 })
+        #expect(updatedChartViews.contains { $0.row.label == "Prompt" && $0.row.current == 90 })
+
+        client.instances[0].state = .stopped
+        client.metricsResponse.uptimeSeconds = 3
+        await controller.refresh().value
+        #expect(originalEnginesItem.title == "Engines (0 running)")
+        #expect(originalEnginesMenu.items.contains { $0.title == "one — stopped" })
+        #expect(originalEnginesMenu.items.contains { $0.title == "Uptime: 3s" })
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+
+        controller.menuDidClose(originalEnginesMenu)
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+        #expect(controller.menu.items.first { $0.title.hasPrefix("Engines (") } === originalEnginesItem)
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+    }
+
+    @Test func testSubmenuCloseKeepsParentMenuRedrawGuard() async throws {
         let client = FakeDaemonClient()
         client.instances = [EngineInstance(instanceId: "one", state: .running)]
         client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 10))
@@ -937,9 +1018,19 @@ struct MenuBarControllerTests {
         let originalItems = controller.menu.items
         let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
         let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+        let originalAliasesItem = try #require(controller.menu.items.first { $0.title == "Aliases" })
+        let originalAliasesMenu = try #require(originalAliasesItem.submenu)
+        #expect(originalEnginesMenu.delegate != nil)
+        #expect(originalAliasesMenu.delegate != nil)
 
         controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalEnginesMenu)
         client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 90))
+        await controller.refresh().value
+        controller.menuDidClose(originalEnginesMenu)
+        await drainMainQueue()
+
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 50))
         await controller.refresh().value
 
         #expect(controller.menu.items.count == originalItems.count)
@@ -947,14 +1038,154 @@ struct MenuBarControllerTests {
             #expect(current === original)
         }
         #expect(originalEnginesItem.submenu === originalEnginesMenu)
+        let chartViews = originalEnginesMenu.items.compactMap { $0.view as? MetricChartView }
+        #expect(chartViews.contains { $0.row.label == "CPU" && $0.row.current == 50 })
 
         controller.menuDidClose(controller.menu)
         await drainMainQueue()
 
-        let updatedEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        #expect(controller.menu.items.first { $0.title.hasPrefix("Engines (") } === originalEnginesItem)
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+        #expect(chartViews.contains { $0.row.label == "CPU" && $0.row.current == 50 })
+    }
+
+    @Test func testAdditionalEngineDefersRebuildUntilAllMenusClose() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalItems = controller.menu.items
+        let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+
+        controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalEnginesMenu)
+        client.instances.append(EngineInstance(instanceId: "two", state: .running))
+        await controller.refresh().value
+
+        for (current, original) in zip(controller.menu.items, originalItems) {
+            #expect(current === original)
+        }
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+        #expect(!originalEnginesMenu.items.contains { $0.title == "two — running" })
+
+        controller.menuDidClose(originalEnginesMenu)
+        await drainMainQueue()
+        #expect(controller.menu.items.first { $0.title.hasPrefix("Engines (") } === originalEnginesItem)
+
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+        let updatedEnginesItem = try #require(controller.menu.items.first { $0.title == "Engines (2 running)" })
         #expect(updatedEnginesItem !== originalEnginesItem)
-        let chartRows = updatedEnginesItem.submenu?.items.compactMap { $0.view as? MetricChartView } ?? []
-        #expect(chartRows.contains { $0.row.label == "CPU" && $0.row.current == 90 })
+        #expect(updatedEnginesItem.submenu?.items.contains { $0.title == "two — running" } == true)
+    }
+
+    @Test func testChangedChartStructureDefersRebuildUntilClose() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(
+            gpus: [GpuStat(index: 0, utilization: 10)],
+            cpu: CpuStat(utilization: 10),
+            speed: 5
+        )
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+        let originalItems = originalEnginesMenu.items
+        let originalLabels = originalItems.compactMap { ($0.view as? MetricChartView)?.row.label }
+        #expect(originalLabels == ["CPU", "GPU 0", "Speed"])
+
+        controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalEnginesMenu)
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 90))
+        await controller.refresh().value
+
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+        for (current, original) in zip(originalEnginesMenu.items, originalItems) {
+            #expect(current === original)
+        }
+        let deferredLabels = originalItems.compactMap { ($0.view as? MetricChartView)?.row.label }
+        #expect(deferredLabels == originalLabels)
+
+        controller.menuDidClose(originalEnginesMenu)
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+        let updatedEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let updatedLabels = updatedEnginesItem.submenu?.items.compactMap { ($0.view as? MetricChartView)?.row.label } ?? []
+        #expect(updatedLabels == ["CPU"])
+    }
+
+    @Test func testEngineSubmenuOmitsUnavailableAndDuplicateMetricRows() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics()
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        let enginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let enginesMenu = try #require(enginesItem.submenu)
+        let chartViews = enginesMenu.items.compactMap { $0.view as? MetricChartView }
+        let titles = enginesMenu.items.map(\.title)
+        #expect(chartViews.isEmpty)
+        #expect(titles.contains("Identity: Unavailable"))
+        #expect(titles.contains("Uptime: Unavailable"))
+        #expect(!titles.contains("Metrics: Unavailable"))
+        #expect(!titles.contains("ETA: Unavailable"))
+        #expect(!titles.contains("Requests in flight: Unavailable"))
+        #expect(!titles.contains("Generation tokens: Unavailable"))
+
+        client.metricsResponse = EngineMetrics(
+            tokens: TokenStats(running: 0, generationTokens: 100),
+            gpus: [GpuStat(index: 0, name: "Apple M4", utilization: 90)],
+            cpu: CpuStat(utilization: 25),
+            promptEtaSeconds: 30
+        )
+        await controller.refresh().value
+
+        let updatedEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let updatedTitles = updatedEnginesItem.submenu?.items.map(\.title) ?? []
+        let updatedCharts = updatedEnginesItem.submenu?.items.compactMap { $0.view as? MetricChartView } ?? []
+        #expect(updatedTitles.contains("ETA: 30s"))
+        #expect(updatedTitles.contains("Requests in flight: 0"))
+        #expect(updatedTitles.contains("Generation tokens: 100"))
+        #expect(!updatedTitles.contains("Apple M4: 90%"))
+        #expect(!updatedTitles.contains("CPU: 25%"))
+        #expect(updatedCharts.contains { $0.row.label == "CPU" && $0.row.current == 25 })
+        #expect(updatedCharts.contains { $0.row.label == "GPU 0" && $0.row.current == 90 })
+    }
+
+    @Test func testAliasChangeDefersRebuildUntilAllMenusClose() async throws {
+        let client = FakeDaemonClient()
+        client.aliases = [Alias(name: "one")]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalAliasesItem = try #require(controller.menu.items.first { $0.title == "Aliases" })
+        let originalAliasesMenu = try #require(originalAliasesItem.submenu)
+        let originalItems = originalAliasesMenu.items
+
+        controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalAliasesMenu)
+        client.aliases = [Alias(name: "two")]
+        await controller.refresh().value
+
+        #expect(originalAliasesItem.submenu === originalAliasesMenu)
+        for (current, original) in zip(originalAliasesMenu.items, originalItems) {
+            #expect(current === original)
+        }
+        #expect(originalAliasesMenu.items.contains { $0.title == "Start one" })
+        #expect(!originalAliasesMenu.items.contains { $0.title == "Start two" })
+
+        controller.menuDidClose(originalAliasesMenu)
+        await drainMainQueue()
+        #expect(controller.menu.items.first { $0.title == "Aliases" } === originalAliasesItem)
+
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+        let updatedAliasesItem = try #require(controller.menu.items.first { $0.title == "Aliases" })
+        #expect(updatedAliasesItem !== originalAliasesItem)
+        #expect(updatedAliasesItem.submenu?.items.contains { $0.title == "Start two" } == true)
+        #expect(updatedAliasesItem.submenu?.items.contains { $0.title == "Start one" } == false)
     }
 
     @Test func testExplicitActionAlsoDefersMenuUpdateWhileOpen() async throws {
@@ -1010,7 +1241,7 @@ struct MenuBarControllerTests {
 
         let enginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
         let chartViews = enginesItem.submenu?.items.compactMap { $0.view as? MetricChartView } ?? []
-        #expect(chartViews.count >= 5)
+        #expect(chartViews.map { $0.row.label } == ["CPU", "Speed"])
         #expect(chartViews.contains { $0.row.label == "CPU" && $0.row.samples.count == 2 })
         #expect(chartViews.contains { $0.row.label == "Speed" })
     }
