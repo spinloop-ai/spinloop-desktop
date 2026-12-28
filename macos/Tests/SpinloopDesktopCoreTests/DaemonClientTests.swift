@@ -8,6 +8,18 @@ private struct FailingTokenProvider: DaemonTokenProviding {
     }
 }
 
+private struct LegacyDaemonClient: DaemonClient {
+    func listInstances() async throws -> [EngineInstance] { [] }
+    func status(instanceId: String) async throws -> EngineInstance {
+        throw DaemonClientError.invalidInstanceID
+    }
+    func metrics(instanceId: String) async throws -> EngineMetrics { EngineMetrics() }
+    func start(_ request: StartRequest) async throws -> StartResponse {
+        throw DaemonClientError.logsOperationUnsupported
+    }
+    func stop(_ request: StopRequest) async throws {}
+}
+
 final class FakeTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [URLRequest] = []
@@ -147,6 +159,38 @@ struct DaemonClientTests {
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer daemon-secret")
         let encoded = String(data: try JSONEncoder().encode(logs), encoding: .utf8) ?? ""
         #expect(!encoded.contains("/private/host-log"))
+    }
+
+    @Test func testLogsWithOffsetUsesQueryAndRejectsNegativeOffset() async throws {
+        let transport = FakeTransport { request in
+            self.response(request, body: #"{"content":"appended","nextOffset":49,"size":49}"#)
+        }
+        let client = URLSessionDaemonClient(
+            baseURL: URL(string: "http://127.0.0.1:4242")!,
+            token: "daemon-secret",
+            transport: transport
+        )
+
+        let logs = try await client.logs(instanceId: "engine/one", offset: 42)
+
+        #expect(logs.content == "appended")
+        #expect(logs.nextOffset == 49)
+        let request = try #require(transport.requests.first)
+        #expect(request.url?.absoluteString == "http://127.0.0.1:4242/v1/engines/engine%2Fone/logs?offset=42")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer daemon-secret")
+
+        _ = await #expect(throws: DaemonClientError.invalidResponse(""), performing: {
+            _ = try await client.logs(instanceId: "engine/one", offset: -1)
+        })
+        #expect(transport.requests.count == 1)
+    }
+
+    @Test func testLegacyClientOffsetLogsFailClosed() async {
+        let client = LegacyDaemonClient()
+
+        _ = await #expect(throws: DaemonClientError.logsOperationUnsupported, performing: {
+            _ = try await client.logs(instanceId: "one", offset: 0)
+        })
     }
 
     @Test func testLogsDecodesMissingAndRejectsBlankIdentity() async throws {
@@ -518,6 +562,12 @@ struct DaemonClientTests {
         })
         _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.metrics(instanceId: "one")
+        })
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
+            _ = try await client.logs(instanceId: "one")
+        })
+        _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
+            _ = try await client.logs(instanceId: "one", offset: 3)
         })
         _ = await #expect(throws: DaemonClientError.remoteHTTPURL, performing: {
             _ = try await client.start(StartRequest(runner: "llamacpp", modelId: "org/model"))
