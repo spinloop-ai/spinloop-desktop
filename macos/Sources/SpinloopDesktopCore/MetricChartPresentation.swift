@@ -86,7 +86,9 @@ public enum MetricChartPresentation {
             unit: .tokensPerSecond
         ))
         rows.append(percentRow(label: "Prompt", current: metrics.promptProgress, samples: history.map { $0.prompt }))
-        return rows
+        return rows.filter { row in
+            row.current != nil || row.samples.contains { sample in sample != nil }
+        }
     }
 
     /// Resource rows replace the corresponding textual lines in the menu;

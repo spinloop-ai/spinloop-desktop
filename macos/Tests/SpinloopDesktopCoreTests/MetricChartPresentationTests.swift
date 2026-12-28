@@ -54,16 +54,38 @@ struct MetricChartPresentationTests {
             history: [HistorySample(time: 1, cpu: 80, memoryPercent: 70)]
         )
         let rows = MetricChartPresentation.rows(metrics)
+        #expect(rows.map { $0.label } == ["CPU", "Memory"])
         let cpu = rows.first { $0.label == "CPU" }!
         #expect(cpu.current == nil)
         #expect(cpu.currentText == nil)
         #expect(cpu.samples == [80])
     }
 
-    @Test func testMissingMetricsAreUnavailableNotZero() {
+    @Test func testPartiallyMissingRowsRetainGapsAndActualZero() throws {
+        let metrics = EngineMetrics(
+            promptProgress: 0,
+            history: [
+                HistorySample(time: 1),
+                HistorySample(time: 2, cpu: 20, prompt: 50)
+            ]
+        )
+
+        let rows = MetricChartPresentation.rows(metrics)
+
+        #expect(rows.map { $0.label } == ["CPU", "Prompt"])
+        let cpu = try #require(rows.first { $0.label == "CPU" })
+        #expect(cpu.current == nil)
+        #expect(cpu.samples == [nil, 20])
+        let prompt = try #require(rows.first { $0.label == "Prompt" })
+        #expect(prompt.current == 0)
+        #expect(prompt.samples == [nil, 50])
+    }
+
+    @Test func testMissingMetricsOmitUnavailableRows() {
         let rows = MetricChartPresentation.rows(nil)
-        #expect(rows.map { $0.label } == ["CPU", "Memory", "GPU", "Speed", "Prompt"])
-        #expect(rows.allSatisfy { $0.current == nil && $0.currentText == nil && $0.samples.isEmpty })
+        let rowsWithEmptyHistory = MetricChartPresentation.rows(EngineMetrics(history: [HistorySample(time: 1)]))
+        #expect(rows.isEmpty)
+        #expect(rowsWithEmptyHistory.isEmpty)
         #expect(MetricChartPresentation.isResourceMetricLine("CPU: 0%"))
         #expect(!MetricChartPresentation.isResourceMetricLine("Requests in flight: 2"))
     }
