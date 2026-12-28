@@ -8,6 +8,7 @@ public final class SettingsWindowController: NSObject {
     public private(set) var configurationDirectoryField: NSTextField?
     public private(set) var socketPathField: NSTextField?
     public private(set) var daemonURLField: NSTextField?
+    public private(set) var terminalProgramField: NSTextField?
     public private(set) var errorMessage: String?
 
     private let defaults: UserDefaults
@@ -51,10 +52,18 @@ public final class SettingsWindowController: NSObject {
         }
     }
 
-    /// Validates and saves only the four non-credential settings. A false
-    /// result leaves the window open with a sanitised inline error.
+    /// Validates and saves only the four non-credential connection settings
+    /// plus the terminal-program override. A false result leaves the window
+    /// open with a sanitised inline error.
     @discardableResult
     public func save() -> Bool {
+        // Validate the terminal override before storing or applying
+        // anything, so an invalid value changes nothing.
+        if case .invalid(let message) = TerminalProgram.parseOverride(terminalProgramField?.stringValue) {
+            errorMessage = message
+            errorField?.stringValue = message
+            return false
+        }
         let settings = DaemonConnectionSettings(
             cliPath: cliPathField?.stringValue,
             configurationDirectory: configurationDirectoryField?.stringValue,
@@ -77,6 +86,7 @@ public final class SettingsWindowController: NSObject {
             store(settings.configurationDirectory, forKey: AppSettings.configDirectoryKey)
             store(settings.socketPath, forKey: AppSettings.socketPathKey)
             store(settings.daemonURL, forKey: AppSettings.daemonURLKey)
+            storeTerminalProgram(terminalProgramField?.stringValue)
             try apply(settingsToApply)
             errorMessage = nil
             errorField?.stringValue = ""
@@ -99,7 +109,7 @@ public final class SettingsWindowController: NSObject {
 
     private func createWindow() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 360),
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: 420),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -111,11 +121,12 @@ public final class SettingsWindowController: NSObject {
             "Spinloop CLI path",
             "Configuration directory",
             "Unix socket path",
-            "Daemon URL (optional)"
+            "Daemon URL (optional)",
+            "Terminal program"
         ]
         var textFields: [NSTextField] = []
         for (index, title) in fields.enumerated() {
-            let y = CGFloat(270 - index * 60)
+            let y = CGFloat(330 - index * 60)
             let label = NSTextField(labelWithString: title)
             label.frame = NSRect(x: 24, y: y + 5, width: 190, height: 22)
             window.contentView?.addSubview(label)
@@ -129,9 +140,10 @@ public final class SettingsWindowController: NSObject {
         self.configurationDirectoryField = textFields[1]
         self.socketPathField = textFields[2]
         self.daemonURLField = textFields[3]
+        self.terminalProgramField = textFields[4]
 
         let error = NSTextField(labelWithString: "")
-        error.frame = NSRect(x: 24, y: 62, width: 566, height: 36)
+        error.frame = NSRect(x: 24, y: 56, width: 566, height: 28)
         error.maximumNumberOfLines = 2
         error.textColor = NSColor.systemRed
         errorField = error
@@ -197,6 +209,24 @@ public final class SettingsWindowController: NSObject {
             daemonPlaceholder = "UDS (default)"
         }
         setField(daemonURLField, value: storedDaemonURL, placeholder: daemonPlaceholder)
+
+        let storedTerminal = defaults.string(forKey: AppSettings.terminalProgramKey)
+        setField(
+            terminalProgramField,
+            value: storedTerminal,
+            placeholder: Self.isBlank(storedTerminal) ? "Auto-detect (Terminal / iTerm2)" : ""
+        )
+    }
+
+    /// A blank terminal field removes the override and restores
+    /// auto-detection, unlike the connection fields where an explicit empty
+    /// value carries meaning.
+    private func storeTerminalProgram(_ value: String?) {
+        if let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            defaults.set(trimmed, forKey: AppSettings.terminalProgramKey)
+        } else {
+            defaults.removeObject(forKey: AppSettings.terminalProgramKey)
+        }
     }
 
     private func setField(_ field: NSTextField?, value: String?, placeholder: String) {
