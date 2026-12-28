@@ -91,12 +91,6 @@ public enum MetricChartPresentation {
         }
     }
 
-    /// Resource rows replace the corresponding textual lines in the menu;
-    /// token counters, ETA, and other status lines remain textual.
-    public static func isResourceMetricLine(_ line: String) -> Bool {
-        ["Speed:", "Prompt:", "CPU:", "Memory:", "GPU"].contains { line.hasPrefix($0) }
-    }
-
     private static func percentRow(label: String, current: Double?, samples: [Double?]) -> MetricChartRow {
         MetricChartRow(
             label: label,

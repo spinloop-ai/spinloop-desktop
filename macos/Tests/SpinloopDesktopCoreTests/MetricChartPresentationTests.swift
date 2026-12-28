@@ -86,7 +86,5 @@ struct MetricChartPresentationTests {
         let rowsWithEmptyHistory = MetricChartPresentation.rows(EngineMetrics(history: [HistorySample(time: 1)]))
         #expect(rows.isEmpty)
         #expect(rowsWithEmptyHistory.isEmpty)
-        #expect(MetricChartPresentation.isResourceMetricLine("CPU: 0%"))
-        #expect(!MetricChartPresentation.isResourceMetricLine("Requests in flight: 2"))
     }
 }

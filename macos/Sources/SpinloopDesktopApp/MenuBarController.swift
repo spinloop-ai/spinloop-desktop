@@ -676,9 +676,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 identity: MenuPresentation.identity(instance, instanceMetrics),
                 uptime: MenuPresentation.uptime(instance, instanceMetrics),
                 charts: MetricChartPresentation.rows(instanceMetrics),
-                metricLines: MenuPresentation.metricsLines(instanceMetrics).filter {
-                    !MetricChartPresentation.isResourceMetricLine($0)
-                },
+                metricLines: MenuPresentation.metricsLines(instanceMetrics),
                 actionID: actionID
             )
         }
@@ -764,7 +762,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                         )
                         enginesMenu.addItem(chartItem)
                     }
-                    for (lineIndex, line) in MenuPresentation.metricsLines(instanceMetrics).filter({ !MetricChartPresentation.isResourceMetricLine($0) }).enumerated() {
+                    for (lineIndex, line) in MenuPresentation.metricsLines(instanceMetrics).enumerated() {
                         enginesMenu.addItem(enginePresentationItem(
                             title: line,
                             engineIndex: engineIndex,

@@ -1091,7 +1091,7 @@ struct MenuBarControllerTests {
         #expect(updatedLabels == ["CPU"])
     }
 
-    @Test func testEngineSubmenuOmitsUnavailableChartRows() async throws {
+    @Test func testEngineSubmenuOmitsUnavailableAndDuplicateMetricRows() async throws {
         let client = FakeDaemonClient()
         client.instances = [EngineInstance(instanceId: "one", state: .running)]
         client.metricsResponse = EngineMetrics()
@@ -1105,9 +1105,29 @@ struct MenuBarControllerTests {
         #expect(chartViews.isEmpty)
         #expect(titles.contains("Identity: Unavailable"))
         #expect(titles.contains("Uptime: Unavailable"))
-        #expect(titles.contains("ETA: Unavailable"))
-        #expect(titles.contains("Requests in flight: Unavailable"))
-        #expect(titles.contains("Generation tokens: Unavailable"))
+        #expect(!titles.contains("Metrics: Unavailable"))
+        #expect(!titles.contains("ETA: Unavailable"))
+        #expect(!titles.contains("Requests in flight: Unavailable"))
+        #expect(!titles.contains("Generation tokens: Unavailable"))
+
+        client.metricsResponse = EngineMetrics(
+            tokens: TokenStats(running: 0, generationTokens: 100),
+            gpus: [GpuStat(index: 0, name: "Apple M4", utilization: 90)],
+            cpu: CpuStat(utilization: 25),
+            promptEtaSeconds: 30
+        )
+        await controller.refresh().value
+
+        let updatedEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let updatedTitles = updatedEnginesItem.submenu?.items.map(\.title) ?? []
+        let updatedCharts = updatedEnginesItem.submenu?.items.compactMap { $0.view as? MetricChartView } ?? []
+        #expect(updatedTitles.contains("ETA: 30s"))
+        #expect(updatedTitles.contains("Requests in flight: 0"))
+        #expect(updatedTitles.contains("Generation tokens: 100"))
+        #expect(!updatedTitles.contains("Apple M4: 90%"))
+        #expect(!updatedTitles.contains("CPU: 25%"))
+        #expect(updatedCharts.contains { $0.row.label == "CPU" && $0.row.current == 25 })
+        #expect(updatedCharts.contains { $0.row.label == "GPU 0" && $0.row.current == 90 })
     }
 
     @Test func testAliasChangeDefersRebuildUntilAllMenusClose() async throws {
