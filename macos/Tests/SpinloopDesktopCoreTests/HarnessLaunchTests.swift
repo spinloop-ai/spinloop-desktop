@@ -81,6 +81,16 @@ import Testing
     @Test func testNonPositiveContextIsOmitted() {
         #expect(HarnessLaunch.make(instance: instance(contextSize: 0))?.contextSize == nil)
     }
+
+    @Test func testIPv6HostIsBracketedAndPathGainsLeadingSlash() {
+        let launch = HarnessLaunch.make(instance: instance(engine: EngineEndpoint(host: "::1", port: 9931, path: "v1")))
+        #expect(launch?.baseURL == "http://[::1]:9931/v1")
+    }
+
+    @Test func testBracketedIPv6HostIsNotDoubleBracketed() {
+        let launch = HarnessLaunch.make(instance: instance(engine: EngineEndpoint(host: "[::1]", port: 9931)))
+        #expect(launch?.baseURL == "http://[::1]:9931/v1")
+    }
 }
 
 @Suite struct TerminalProgramTests {
@@ -95,6 +105,11 @@ import Testing
         #expect(TerminalProgram.resolve(override: nil, environment: ["TERM_PROGRAM": "Apple_Terminal"]) == .terminalApp)
         #expect(TerminalProgram.resolve(override: nil, environment: ["LC_TERMINAL": "Apple_Terminal"]) == .terminalApp)
         #expect(TerminalProgram.resolve(override: nil, environment: ["TERM_PROGRAM": "iTerm.app", "LC_TERMINAL": "Apple_Terminal"]) == .iTerm2)
+    }
+
+    @Test func testInvalidOverrideFallsThroughToEnvironmentDetection() {
+        #expect(TerminalProgram.resolve(override: "WezTerm", environment: ["TERM_PROGRAM": "iTerm.app"]) == .iTerm2)
+        #expect(TerminalProgram.resolve(override: "WezTerm", environment: [:]) == .terminalApp)
     }
 
     @Test func testUndetectedFallsBackToTerminalApp() {

@@ -16,5 +16,5 @@
 
 ## 4. Documentation and verification
 
-- [ ] 4.1 Document **Launch Harness**, the endpoint-derived `harness add` launch, terminal detection, and the Settings override in `macos/README.md`; verify the documented behaviour matches the tests
-- [ ] 4.2 Run the full Swift test suite and strict OpenSpec validation; verify all pass
+- [x] 4.1 Document **Launch Harness**, the endpoint-derived `harness add` launch, terminal detection, and the Settings override in `macos/README.md`; verify the documented behaviour matches the tests
+- [x] 4.2 Run the full Swift test suite and strict OpenSpec validation; verify all pass

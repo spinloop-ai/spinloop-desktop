@@ -1758,6 +1758,51 @@ struct MenuBarControllerTests {
         #expect(controller.errorMessage?.contains("not running") == true)
     }
 
+    @Test func testLaunchHarnessShownFromMetricsModelWhenInstanceLacksOne() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "one", state: .running, runner: "llamacpp", engine: EngineEndpoint(port: 9931))
+        ]
+        client.metricsResponse = EngineMetrics(modelId: "metrics/model")
+        let (controller, _, _) = makeController(client: client, connection: harnessConnection())
+        await controller.refresh().value
+
+        #expect(allMenuItems(controller.menu).contains { $0.title == "Launch Harness" })
+    }
+
+    @Test func testLaunchHarnessFallsBackToBareSpinloopWhenConfiguredCLIIsInvalid() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "one", state: .running, runner: "llamacpp", model: "org/model", engine: EngineEndpoint(port: 9931))
+        ]
+        let connection = ResolvedDaemonConnection(
+            configurationDirectory: "/tmp/spinloop-test",
+            cliPath: "/no/such/spinloop",
+            socketPath: "/tmp/spinloop-test/daemon.sock",
+            endpoint: .unix(socketPath: "/tmp/spinloop-test/daemon.sock")
+        )
+        let runner = FakeHarnessTerminalRunner()
+        let (controller, _, _) = makeController(client: client, connection: connection, harnessTerminalRunner: runner)
+        await controller.refresh().value
+
+        controller.launchHarness(instanceId: "one")
+
+        #expect(runner.scripts.count == 1)
+        #expect((runner.scripts.first ?? []).joined(separator: " ").contains("'spinloop' 'harness' 'add'"))
+    }
+
+    @Test func testLaunchHarnessUnknownInstanceOpensNothing() async throws {
+        let client = FakeDaemonClient()
+        let runner = FakeHarnessTerminalRunner()
+        let (controller, _, _) = makeController(client: client, connection: harnessConnection(), harnessTerminalRunner: runner)
+        await controller.refresh().value
+
+        controller.launchHarness(instanceId: "missing")
+
+        #expect(runner.scripts.isEmpty)
+        #expect(controller.errorMessage?.contains("not running") == true)
+    }
+
     @Test func testLaunchHarnessFailureIsSanitisedMenuError() async throws {
         let client = FakeDaemonClient()
         client.instances = [
