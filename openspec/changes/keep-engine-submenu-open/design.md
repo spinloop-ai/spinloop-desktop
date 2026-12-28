@@ -10,6 +10,7 @@
 
 - Update existing engine statistics on every changed poll while preserving menu, submenu, item, and chart-view identities.
 - Omit chart rows with no current value and no non-nil history sample while retaining history-only rows.
+- Emit supplementary text only for available ETA, request, and generation-token values, without chart-backed resource duplicates.
 - Keep structural and non-engine presentation changes deferred until all open menus close.
 - Retain the existing polling interval, daemon requests, and nested-menu callback tracking.
 
@@ -22,7 +23,11 @@
 
 ### Filter unavailable rows at the presentation boundary
 
-`MetricChartPresentation.rows` will return only rows with a current value or at least one non-nil history sample. This removes dead CPU, memory, GPU, Speed, and Prompt rows consistently from snapshots and rebuilt menus. History-only rows remain available for stopped engines, and textual metric lines are unchanged. A row appearing or disappearing changes chart labels and therefore follows the existing structural deferral path rather than mutating an open menu.
+`MetricChartPresentation.rows` will return only rows with a current value or at least one non-nil history sample. This removes dead CPU, memory, GPU, Speed, and Prompt rows consistently from snapshots and rebuilt menus. History-only rows remain available for stopped engines. A row appearing or disappearing changes chart labels and therefore follows the existing structural deferral path rather than mutating an open menu.
+
+### Generate only available supplementary text
+
+`MenuPresentation.metricsLines` will return only available ETA, requests-in-flight, and generation-token lines. The controller will consume these lines directly instead of filtering resource strings by prefix. Chart-backed CPU, memory, GPU, Speed, and Prompt text will no longer be emitted, so named GPUs cannot duplicate their charts and unavailable supplementary values produce no row. Identity and uptime presentation remain unchanged. Supplementary line count changes remain structural and use the deferred rebuild path.
 
 ### Separate live engine values from menu structure
 
@@ -51,4 +56,4 @@ Keep the set of open menu object identities and the Engines/Aliases delegates fr
 
 ## Migration Plan
 
-No persisted state or API migration is required. The next app build keeps the five-second polling and open-submenu identity guarantees, refreshes visible statistics in place, and omits completely unavailable chart rows. Rollback restores the previous presentation and controller.
+No persisted state or API migration is required. The next app build keeps the five-second polling and open-submenu identity guarantees, refreshes visible statistics in place, and omits unavailable chart and supplementary text rows without duplicating named resources. Rollback restores the previous presentation and controller.

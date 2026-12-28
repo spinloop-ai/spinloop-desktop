@@ -12,10 +12,12 @@
 - [x] 2.3 Preserve deferred structural updates and nested-menu guarding; verify regressions cover row/engine/alias changes and a submenu closing before its parent
 - [x] 2.4 Omit chart rows with no current value or non-nil history sample; verify empty, partially missing, and history-only presentation tests
 - [x] 2.5 Verify the menu omits dead rows and defers row-availability changes while open, and update `macos/README.md`
+- [ ] 2.6 Emit only available supplementary text and remove chart-backed resource strings; verify unavailable values and named GPUs produce no duplicate text rows
+- [ ] 2.7 Update menu regressions and `macos/README.md` for the simplified supplementary presentation; verify available zero values remain visible
 
 ## 3. Integration verification
 
-- [x] 3.1 Run the full Swift test suite and strict OpenSpec validation; verify all tests and validation pass
+- [ ] 3.1 Run the full Swift test suite and strict OpenSpec validation; verify all tests and validation pass
 
 ## Workflow follow-up
 

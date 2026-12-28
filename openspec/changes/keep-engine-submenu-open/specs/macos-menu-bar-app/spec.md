@@ -3,15 +3,15 @@
 ## MODIFIED Requirements
 
 ### Requirement: Engine submenu presents inline metrics charts
-For each engine, the submenu SHALL present available current gauges and retained-history sparklines for CPU, memory, GPU, generation speed, and prompt progress. A row with neither a current value nor any non-nil history sample SHALL be omitted. Partially missing values SHALL remain unavailable or gaps, never zero.
+For each engine, the submenu SHALL present available current gauges and retained-history sparklines for CPU, memory, GPU, speed, and prompt. Rows with neither current nor non-nil history data SHALL be omitted. Supplementary text SHALL appear only when available, without duplicating chart-backed resources. Partial gaps SHALL never become zero.
 
 #### Scenario: Current values and retained history are shown
-- **WHEN** metrics contain current figures and retained history
-- **THEN** the engine entry shows the current gauges and inline sparklines for each available series
+- **WHEN** metrics contain current figures, retained history, and a named GPU
+- **THEN** the engine entry shows available gauges, sparklines, and supplementary values without a duplicate named-GPU text row
 
 #### Scenario: Missing metrics do not become zero
-- **WHEN** a row has no current value and no non-nil history samples
-- **THEN** the row is omitted rather than shown as zero or a dead unavailable row
+- **WHEN** a chart row has no current value and no non-nil history samples, or a supplementary value is unavailable
+- **THEN** the corresponding row is omitted rather than shown as zero or a dead unavailable row
 - **AND** when only some values or samples are missing
 - **THEN** the remaining values stay unavailable or gaps, never zero
 
