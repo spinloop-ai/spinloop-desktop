@@ -38,14 +38,22 @@ struct MetricChartPresentationTests {
         #expect(cpu.currentText == "25%")
         #expect(cpu.samples == [10, nil])
         #expect(cpu.maximum == 100)
+        #expect(cpu.usesUtilisationThresholds)
+        let memory = rows.first { $0.label == "Memory" }!
+        #expect(memory.usesUtilisationThresholds)
         let gpu = rows.first { $0.label == "GPU 0" }!
         #expect(gpu.current == 50)
         #expect(gpu.samples == [40, nil])
+        #expect(gpu.usesUtilisationThresholds)
+        let gpuMemory = rows.first { $0.label == "GPU 0 memory" }!
+        #expect(gpuMemory.usesUtilisationThresholds)
         let speed = rows.first { $0.label == "Speed" }!
         #expect(speed.currentText == "12.5 tokens/s")
         #expect(speed.maximum == 12.5)
+        #expect(!speed.usesUtilisationThresholds)
         let prompt = rows.first { $0.label == "Prompt" }!
         #expect(prompt.samples == [30, nil])
+        #expect(!prompt.usesUtilisationThresholds)
     }
 
     @Test func testStoppedEngineRetainsHistoryWithoutCurrentValues() {

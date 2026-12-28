@@ -113,4 +113,100 @@ struct MetricChartViewTests {
         #expect(view.toolTip?.contains("Unavailable") == true)
         #expect(view.toolTip?.contains("0%") != true)
     }
+
+    @Test func testGaugeColoursMatchSpinloopThresholds() {
+        let row = makeRow()
+
+        #expect(MetricChartView.gaugeColour(for: row, value: 79.9) == .systemGreen)
+        #expect(MetricChartView.gaugeColour(for: row, value: 80) == .systemYellow)
+        #expect(MetricChartView.gaugeColour(for: row, value: 90) == .systemYellow)
+        #expect(MetricChartView.gaugeColour(for: row, value: 90.1) == .systemRed)
+    }
+
+    @Test func testSparklineColoursUseEachSamplesOwnValue() {
+        let row = MetricChartRow(
+            label: "CPU",
+            current: 95,
+            currentText: "95%",
+            samples: [50, 85, 95],
+            maximum: 100,
+            unit: .percent
+        )
+
+        #expect(MetricChartView.sparklineColour(for: row, value: 50) == .controlAccentColor)
+        #expect(MetricChartView.sparklineColour(for: row, value: 80) == .systemYellow)
+        #expect(MetricChartView.sparklineColour(for: row, value: 90) == .systemYellow)
+        #expect(MetricChartView.sparklineColour(for: row, value: 95) == .systemRed)
+    }
+
+    @Test func testNonUtilisationAndInvalidRowsStayNeutral() {
+        let speed = makeRow(label: "Speed", unit: .tokensPerSecond, maximum: 10)
+        let prompt = makeRow(label: "Prompt")
+        let invalidScale = makeRow(maximum: 0)
+
+        for row in [speed, prompt, invalidScale] {
+            #expect(MetricChartView.gaugeColour(for: row, value: 100) == .controlAccentColor)
+            #expect(MetricChartView.sparklineColour(for: row, value: 100) == .controlAccentColor)
+        }
+    }
+
+    @Test func testDrawAppliesThresholdColoursToGaugeAndSparklinePoints() throws {
+        let row = MetricChartRow(
+            label: "CPU",
+            current: 95,
+            currentText: "95%",
+            samples: [50, 85, 95],
+            maximum: 100,
+            unit: .percent
+        )
+        let view = MetricChartView(frame: NSRect(x: 0, y: 0, width: 360, height: 54), row: row)
+        let window = NSWindow(
+            contentRect: view.bounds,
+            styleMask: [],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView?.addSubview(view)
+        let image = NSImage(size: view.bounds.size)
+
+        image.lockFocus()
+        view.draw(view.bounds)
+        image.unlockFocus()
+
+        let data = try #require(image.tiffRepresentation)
+        let bitmap = try #require(NSBitmapImageRep(data: data))
+        let gauge = try #require(bitmap.colorAt(x: 20, y: 26))
+        let yellowPoint = try #require(bitmap.colorAt(x: 180, y: 37))
+        let redPoint = try #require(bitmap.colorAt(x: 352, y: 36))
+        #expect(isRed(gauge))
+        #expect(isYellow(yellowPoint))
+        #expect(isRed(redPoint))
+    }
+
+    private func isRed(_ color: NSColor) -> Bool {
+        let rgb = color.usingColorSpace(.deviceRGB) ?? color
+        return rgb.redComponent > 0.8 &&
+            rgb.redComponent > rgb.greenComponent * 1.5 &&
+            rgb.redComponent > rgb.blueComponent * 1.5
+    }
+
+    private func isYellow(_ color: NSColor) -> Bool {
+        let rgb = color.usingColorSpace(.deviceRGB) ?? color
+        return rgb.redComponent > 0.8 && rgb.greenComponent > 0.5 && rgb.blueComponent < 0.35
+    }
+
+    private func makeRow(
+        label: String = "CPU",
+        unit: MetricChartUnit = .percent,
+        maximum: Double = 100
+    ) -> MetricChartRow {
+        MetricChartRow(
+            label: label,
+            current: nil,
+            currentText: nil,
+            samples: [],
+            maximum: maximum,
+            unit: unit
+        )
+    }
 }

@@ -15,6 +15,12 @@ public struct MetricChartRow: Codable, Equatable, Sendable {
     public let maximum: Double
     public let unit: MetricChartUnit
 
+    /// Resource percentages use Spinloop's utilisation thresholds. Prompt
+    /// progress and generation speed retain the neutral chart colour.
+    public var usesUtilisationThresholds: Bool {
+        unit == .percent && label != "Prompt"
+    }
+
     public init(
         label: String,
         current: Double?,
