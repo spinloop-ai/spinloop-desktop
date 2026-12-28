@@ -31,9 +31,15 @@ private struct EngineMenuItemMetadata {
     let kind: Kind
 }
 
-private struct MenuSnapshot: Equatable {
+private struct LifecycleMenuSnapshot: Equatable {
+    let startVisible: Bool
+    let stopVisible: Bool
     let startEnabled: Bool
     let stopEnabled: Bool
+}
+
+private struct MenuSnapshot: Equatable {
+    let lifecycle: LifecycleMenuSnapshot
     let lifecycleMessage: String?
     let stale: Bool
     let errorMessage: String?
@@ -537,7 +543,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             return
         }
         guard isMenuOpen else {
-            rebuildMenu()
+            rebuildMenu(snapshot)
             renderedMenuSnapshot = snapshot
             pendingMenuSnapshot = nil
             return
@@ -553,8 +559,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func canUpdateLiveEnginePresentation(from rendered: MenuSnapshot, to snapshot: MenuSnapshot) -> Bool {
-        guard rendered.startEnabled == snapshot.startEnabled,
-              rendered.stopEnabled == snapshot.stopEnabled,
+        guard rendered.lifecycle == snapshot.lifecycle,
               rendered.lifecycleMessage == snapshot.lifecycleMessage,
               rendered.stale == snapshot.stale,
               rendered.errorMessage == snapshot.errorMessage,
@@ -620,6 +625,30 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func makeMenuSnapshot() -> MenuSnapshot {
         let processState = daemonProcessController.state
+        let lifecycle: LifecycleMenuSnapshot
+        if usesExplicitHTTPConnection {
+            lifecycle = LifecycleMenuSnapshot(
+                startVisible: true,
+                stopVisible: true,
+                startEnabled: false,
+                stopEnabled: false
+            )
+        } else if processState == .idle {
+            lifecycle = LifecycleMenuSnapshot(
+                startVisible: true,
+                stopVisible: false,
+                startEnabled: connection != nil,
+                stopEnabled: false
+            )
+        } else {
+            lifecycle = LifecycleMenuSnapshot(
+                startVisible: false,
+                stopVisible: true,
+                startEnabled: false,
+                stopEnabled: processState == .running || processState == .starting
+            )
+        }
+
         let lifecycleMessage: String?
         if usesExplicitHTTPConnection {
             lifecycleMessage = "Using configured daemon URL; local lifecycle controls are disabled"
@@ -655,8 +684,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         }
 
         return MenuSnapshot(
-            startEnabled: !usesExplicitHTTPConnection && connection != nil && processState == .idle,
-            stopEnabled: !usesExplicitHTTPConnection && (processState == .running || processState == .starting),
+            lifecycle: lifecycle,
             lifecycleMessage: lifecycleMessage,
             stale: stale,
             errorMessage: errorMessage,
@@ -668,27 +696,22 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         )
     }
 
-    private func rebuildMenu() {
+    private func rebuildMenu(_ snapshot: MenuSnapshot) {
         menu.removeAllItems()
-        let startDaemon = NSMenuItem(title: "Start Spinloop", action: #selector(startSpinloopItem), keyEquivalent: "")
-        startDaemon.target = self
-        startDaemon.isEnabled = !usesExplicitHTTPConnection && connection != nil && daemonProcessController.state == .idle
-        menu.addItem(startDaemon)
-        let stopDaemon = NSMenuItem(title: "Stop Spinloop", action: #selector(stopSpinloopItem), keyEquivalent: "")
-        stopDaemon.target = self
-        stopDaemon.isEnabled = !usesExplicitHTTPConnection && (daemonProcessController.state == .running || daemonProcessController.state == .starting)
-        menu.addItem(stopDaemon)
-        if usesExplicitHTTPConnection {
-            menu.addItem(disabledItem("Using configured daemon URL; local lifecycle controls are disabled"))
-        } else if daemonProcessController.state != .idle {
-            let stateTitle: String
-            switch daemonProcessController.state {
-            case .idle: stateTitle = "stopped"
-            case .starting: stateTitle = "starting"
-            case .running: stateTitle = "running"
-            case .stopping: stateTitle = "stopping"
-            }
-            menu.addItem(disabledItem("Daemon: \(stateTitle)"))
+        if snapshot.lifecycle.startVisible {
+            let startDaemon = NSMenuItem(title: "Start Spinloop", action: #selector(startSpinloopItem), keyEquivalent: "")
+            startDaemon.target = self
+            startDaemon.isEnabled = snapshot.lifecycle.startEnabled
+            menu.addItem(startDaemon)
+        }
+        if snapshot.lifecycle.stopVisible {
+            let stopDaemon = NSMenuItem(title: "Stop Spinloop", action: #selector(stopSpinloopItem), keyEquivalent: "")
+            stopDaemon.target = self
+            stopDaemon.isEnabled = snapshot.lifecycle.stopEnabled
+            menu.addItem(stopDaemon)
+        }
+        if let lifecycleMessage = snapshot.lifecycleMessage {
+            menu.addItem(disabledItem(lifecycleMessage))
         }
         menu.addItem(NSMenuItem.separator())
         if stale {

@@ -66,6 +66,21 @@ The **Stop Spinloop** menu action SHALL require explicit confirmation and SHALL 
 - **WHEN** the app quits while using an explicit URL or a read-only existing daemon
 - **THEN** no process signal or engine stop-all request is sent
 
+### Requirement: Lifecycle menu actions are mutually exclusive
+For the default local UDS configuration, the menu SHALL show exactly one of **Start Spinloop** or **Stop Spinloop**, selecting the action that matches whether an app-owned daemon child is running.
+
+#### Scenario: App-owned daemon is running
+- **WHEN** the app owns a running daemon child
+- **THEN** **Stop Spinloop** is shown and **Start Spinloop** is hidden
+
+#### Scenario: No app-owned daemon is running
+- **WHEN** the app-owned daemon is idle
+- **THEN** **Start Spinloop** is shown and **Stop Spinloop** is hidden
+
+#### Scenario: App-owned daemon is stopping
+- **WHEN** the app-owned daemon child is stopping
+- **THEN** **Stop Spinloop** is shown but disabled and **Start Spinloop** is hidden
+
 ### Requirement: Settings window owns connection paths
 The app SHALL provide a native **Settings…** window containing non-credential fields for the Spinloop CLI path, configuration directory, UDS socket path, and HTTP(S) daemon URL. Saving SHALL apply the selected connection and configuration without persisting tokens or other credentials; the standalone config-directory panel SHALL no longer be offered.
 
