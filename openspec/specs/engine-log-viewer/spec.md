@@ -119,3 +119,41 @@ When the daemon marks an incremental response with `staleOffset: true`, the wind
 #### Scenario: Truncated or replaced log is rebased
 - **WHEN** a following response reports `staleOffset: true`
 - **THEN** the window displays the response content as a new baseline and stores its `nextOffset` for the next request
+
+#### Scenario: Empty stale replacement clears content and announces the update
+- **WHEN** a following response reports `staleOffset: true` with empty content
+- **THEN** the window clears the old baseline and posts a generic logs-updated announcement without exposing an instance ID
+
+### Requirement: Log responses are isolated to their daemon connection
+Log responses and errors SHALL only update the Logs window for the daemon connection and request generation that initiated them. Changing the daemon connection SHALL invalidate outstanding full and incremental follow work and prevent stale content from being presented as current.
+
+#### Scenario: Late response from a previous connection is ignored
+- **WHEN** the daemon connection changes while a log request is in flight and the previous connection later responds
+- **THEN** the late response or error does not change the current window's log content, missing state, or error state
+
+#### Scenario: Late incremental response from a previous connection is ignored
+- **WHEN** the daemon connection changes while an offset-based Follow Logs request is in flight
+- **THEN** the late incremental content or error is ignored and does not replace or append to the current connection's output
+
+#### Scenario: Reload uses the current connection
+- **WHEN** the user opens or refreshes Logs after a connection change while Follow Logs is disabled
+- **THEN** the request uses the current daemon connection and selected instance without starting background polling
+
+#### Scenario: Instance identifiers are excluded from announcements
+- **WHEN** an instance ID contains sensitive or malformed text
+- **THEN** loading, loaded, content, missing, follow, and error announcements use generic messages and exclude that ID
+
+### Requirement: Log window layout and status remain native and accessible
+The Logs window SHALL retain usable content, Follow Logs, and Refresh controls at its supported window sizes, expose accessible names and roles for its content and actions, expose the Follow Logs checked state, support keyboard operation, and expose loading, content, missing-log, follow, and error changes to assistive technology.
+
+#### Scenario: Window is resized
+- **WHEN** the Logs window is resized within its supported minimum and larger sizes
+- **THEN** the log content, Follow Logs control, and Refresh control remain visible and usable with consistent native margins and current-width wrapping
+
+#### Scenario: Log controls have accessible names and keyboard paths
+- **WHEN** assistive technology or a keyboard-only user focuses the log content, Follow Logs, or Refresh control
+- **THEN** each has an accessible name and role, Follow Logs exposes its checked state and can be toggled without a pointer, and Refresh can be activated without a pointer
+
+#### Scenario: Asynchronous status changes
+- **WHEN** log loading, content, missing-log, follow, or error state changes, including an empty stale-offset replacement
+- **THEN** assistive technology receives the updated generic status without exposing unsanitised transport details

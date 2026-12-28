@@ -28,7 +28,7 @@ if [[ -z "$VERSION" ]]; then
   VERSION="dev"
 fi
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$CONTENTS/Info.plist"
-cp "$RESOURCES/SpinloopIcon.icns" "$CONTENTS/Resources/SpinloopIcon.icns"
+cp "$RESOURCES/SpinloopAppIcon.icns" "$CONTENTS/Resources/SpinloopAppIcon.icns"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 
 printf 'Built %s\n' "$APP_BUNDLE"

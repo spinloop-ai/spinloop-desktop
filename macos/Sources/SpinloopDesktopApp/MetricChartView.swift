@@ -6,6 +6,7 @@ public final class MetricChartView: NSView, NSSecureCoding {
     nonisolated public static var supportsSecureCoding: Bool { true }
 
     public private(set) var row: MetricChartRow
+    public private(set) var accessibilitySummary = ""
 
     public init(frame: NSRect, row: MetricChartRow) {
         self.row = row
@@ -39,15 +40,60 @@ public final class MetricChartView: NSView, NSSecureCoding {
 
     private func configure() {
         autoresizingMask = .width
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityHelp("Metric gauge and history chart")
         updateToolTip()
     }
 
     private func updateToolTip() {
-        toolTip = "\(row.label): \(row.currentText ?? MenuPresentation.unavailable)"
+        accessibilitySummary = makeAccessibilitySummary()
+        toolTip = accessibilitySummary
     }
 
     public override func accessibilityLabel() -> String? {
-        "\(row.label): \(row.currentText ?? MenuPresentation.unavailable)"
+        accessibilitySummary
+    }
+
+    private func makeAccessibilitySummary() -> String {
+        var components = ["\(row.label): \(row.currentText ?? MenuPresentation.unavailable)"]
+        let values = row.samples.compactMap { $0 }
+        if values.isEmpty {
+            components.append("history unavailable")
+        } else {
+            let minimum = values.min()!
+            let maximum = values.max()!
+            if minimum == maximum {
+                components.append("range \(format(minimum))")
+            } else {
+                components.append("range \(format(minimum))–\(format(maximum))")
+            }
+            if values.count > 1 {
+                let previous = values[values.count - 2]
+                let latest = values[values.count - 1]
+                if latest > previous {
+                    components.append("trend rising")
+                } else if latest < previous {
+                    components.append("trend falling")
+                } else {
+                    components.append("trend steady")
+                }
+            }
+        }
+        let gapCount = row.samples.count - values.count
+        if gapCount > 0 {
+            components.append("\(gapCount) missing \(gapCount == 1 ? "sample" : "samples")")
+        }
+        return components.joined(separator: ". ") + "."
+    }
+
+    private func format(_ value: Double) -> String {
+        switch row.unit {
+        case .percent:
+            return String(format: "%.0f%%", value)
+        case .tokensPerSecond:
+            return String(format: "%.1f tokens/s", value)
+        }
     }
 
     static func gaugeColour(for row: MetricChartRow, value: Double) -> NSColor {

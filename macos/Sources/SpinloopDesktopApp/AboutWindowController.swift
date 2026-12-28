@@ -12,29 +12,67 @@ public final class AboutWindowController: NSObject {
     public private(set) var desktopVersionField: NSTextField?
     public private(set) var daemonVersionField: NSTextField?
     public private(set) var websiteButton: NSButton?
+    public private(set) var iconView: NSImageView?
     public private(set) var errorField: NSTextField?
     public let websiteURL = URL(string: "https://spinloop.ai")!
 
-    private var client: any DaemonClient
+    private var client: (any DaemonClient)?
     private let versionProvider: () -> String
     private let openWindow: ((NSWindow) -> Void)?
     private let windowPresentation: WindowPresentation
     private let openURL: (URL) -> Void
+    private let announce: (String) -> Void
     private var loadTask: Task<Void, Never>?
     private var generation = 0
 
-    public init(
+    public convenience init(
         client: any DaemonClient,
         versionProvider: @escaping () -> String = { AppVersion.current() },
         openWindow: ((NSWindow) -> Void)? = nil,
         windowPresentation: WindowPresentation? = nil,
         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
+        self.init(
+            client: client,
+            versionProvider: versionProvider,
+            openWindow: openWindow,
+            windowPresentation: windowPresentation,
+            openURL: openURL,
+            announce: nil
+        )
+    }
+
+    public convenience init(
+        client: (any DaemonClient)?,
+        versionProvider: @escaping () -> String = { AppVersion.current() },
+        openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil,
+        openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
+    ) {
+        self.init(
+            client: client,
+            versionProvider: versionProvider,
+            openWindow: openWindow,
+            windowPresentation: windowPresentation,
+            openURL: openURL,
+            announce: nil
+        )
+    }
+
+    public init(
+        client: (any DaemonClient)?,
+        versionProvider: @escaping () -> String = { AppVersion.current() },
+        openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil,
+        openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
+        announce: ((String) -> Void)?
+    ) {
         self.client = client
         self.versionProvider = versionProvider
         self.openWindow = openWindow
         self.windowPresentation = windowPresentation ?? WindowPresentation()
         self.openURL = openURL
+        self.announce = announce ?? WindowLayout.announce
         super.init()
     }
 
@@ -43,15 +81,23 @@ public final class AboutWindowController: NSObject {
     }
 
     public func updateClient(_ newClient: any DaemonClient) {
+        updateClient(Optional(newClient))
+    }
+
+    public func updateClient(_ newClient: (any DaemonClient)?) {
         client = newClient
         generation += 1
         loadTask?.cancel()
         loadTask = nil
         if window != nil {
-            daemonVersion = "Loading…"
+            daemonVersion = newClient == nil ? MenuPresentation.unavailable : "Loading…"
             errorMessage = nil
             updateFields()
-            _ = startPing()
+            if newClient != nil {
+                _ = startPing()
+            } else {
+                announce("Daemon version unavailable.")
+            }
         }
     }
 
@@ -59,12 +105,16 @@ public final class AboutWindowController: NSObject {
     /// callers and tests await the first result; the menu discards it.
     @discardableResult
     public func show() -> Task<Void, Never> {
+        let isVisible = window?.isVisible == true
         let version = versionProvider().trimmingCharacters(in: .whitespacesAndNewlines)
         desktopVersion = version.isEmpty ? "dev" : version
-        daemonVersion = "Loading…"
+        daemonVersion = client == nil ? MenuPresentation.unavailable : "Loading…"
         errorMessage = nil
         ensureWindow()
         updateFields()
+        if !isVisible {
+            window?.makeFirstResponder(websiteButton)
+        }
         return startPing()
     }
 
@@ -87,55 +137,111 @@ public final class AboutWindowController: NSObject {
 
     private func createWindow() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 250),
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 240),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
         window.title = "About Spinloop Desktop"
         window.isReleasedWhenClosed = false
+        let contentView = window.contentView!
 
-        let title = NSTextField(labelWithString: "Spinloop Desktop")
-        title.font = .boldSystemFont(ofSize: 18)
-        title.frame = NSRect(x: 24, y: 190, width: 372, height: 28)
-        window.contentView?.addSubview(title)
+        let iconView = NSImageView(frame: .zero)
+        iconView.image = SpinloopAppIcon.makeAboutImage(side: 64)
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.setAccessibilityRole(.image)
+        iconView.setAccessibilityLabel("Spinloop Desktop app icon")
+        iconView.setAccessibilityHelp("Spinloop Desktop application icon")
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentHuggingPriority(.required, for: .vertical)
 
-        let desktopLabel = NSTextField(labelWithString: "Desktop version")
-        desktopLabel.frame = NSRect(x: 24, y: 145, width: 130, height: 22)
-        window.contentView?.addSubview(desktopLabel)
+        let title = WindowLayout.label(
+            "Spinloop Desktop",
+            font: .boldSystemFont(ofSize: 20)
+        )
+        title.setContentHuggingPriority(.required, for: .vertical)
+        let header = WindowLayout.horizontalStack(spacing: 16)
+        header.addArrangedSubview(iconView)
+        header.addArrangedSubview(title)
+        header.setContentHuggingPriority(.required, for: .vertical)
+
         let desktopValue = NSTextField(labelWithString: "")
-        desktopValue.frame = NSRect(x: 160, y: 145, width: 236, height: 22)
         desktopValue.isSelectable = true
-        window.contentView?.addSubview(desktopValue)
-
-        let daemonLabel = NSTextField(labelWithString: "Daemon version")
-        daemonLabel.frame = NSRect(x: 24, y: 105, width: 130, height: 22)
-        window.contentView?.addSubview(daemonLabel)
+        desktopValue.font = .systemFont(ofSize: 13)
         let daemonValue = NSTextField(labelWithString: "")
-        daemonValue.frame = NSRect(x: 160, y: 105, width: 236, height: 22)
         daemonValue.isSelectable = true
-        window.contentView?.addSubview(daemonValue)
+        daemonValue.font = .systemFont(ofSize: 13)
 
-        let websiteLabel = NSTextField(labelWithString: "Website")
-        websiteLabel.frame = NSRect(x: 24, y: 65, width: 130, height: 22)
-        window.contentView?.addSubview(websiteLabel)
-        let website = NSButton(title: "spinloop.ai", target: self, action: #selector(openWebsiteItem(_:)))
-        website.bezelStyle = .rounded
+        let desktopRow = WindowLayout.row(
+            labelText: "Desktop version",
+            control: desktopValue,
+            labelWidth: 130
+        )
+        let daemonRow = WindowLayout.row(
+            labelText: "Daemon version",
+            control: daemonValue,
+            labelWidth: 130
+        )
+
+        let website = NSButton(frame: .zero)
+        website.title = "spinloop.ai"
+        website.bezelStyle = .regularSquare
         website.isBordered = false
         website.contentTintColor = .linkColor
-        website.frame = NSRect(x: 160, y: 61, width: 236, height: 28)
-        window.contentView?.addSubview(website)
+        website.font = .systemFont(ofSize: 13)
+        website.alignment = .left
+        website.attributedTitle = NSAttributedString(
+            string: "spinloop.ai",
+            attributes: [
+                .foregroundColor: NSColor.linkColor,
+                .underlineStyle: NSUnderlineStyle.single.rawValue
+            ]
+        )
+        website.target = self
+        website.action = #selector(openWebsiteItem(_:))
+        website.refusesFirstResponder = false
+        website.setAccessibilityRole(.link)
+        website.setAccessibilitySubrole(.textLink)
+        website.setAccessibilityLabel("Spinloop website")
+        website.setAccessibilityHelp("Opens https://spinloop.ai")
+        website.setAccessibilityURL(websiteURL)
+        website.translatesAutoresizingMaskIntoConstraints = false
+        let websiteRow = WindowLayout.row(
+            labelText: "Website",
+            control: website,
+            labelWidth: 130
+        )
 
-        let error = NSTextField(labelWithString: "")
-        error.frame = NSRect(x: 24, y: 20, width: 372, height: 32)
+        let error = WindowLayout.label("")
         error.maximumNumberOfLines = 2
         error.textColor = .systemRed
-        window.contentView?.addSubview(error)
+        error.setContentHuggingPriority(.required, for: .vertical)
+
+        let content = WindowLayout.verticalStack()
+        WindowLayout.addArrangedSubview(header, to: content)
+        WindowLayout.addArrangedSubview(desktopRow, to: content)
+        WindowLayout.addArrangedSubview(daemonRow, to: content)
+        WindowLayout.addArrangedSubview(websiteRow, to: content)
+        content.setCustomSpacing(16, after: websiteRow)
+        WindowLayout.addArrangedSubview(error, to: content)
+        contentView.addSubview(content)
+        header.setAccessibilityChildrenInNavigationOrder([iconView, title])
+        content.setAccessibilityChildrenInNavigationOrder([header, desktopRow, daemonRow, websiteRow, error])
+        contentView.setAccessibilityChildrenInNavigationOrder([content])
+        WindowLayout.pinTopLeadingTrailing(content, to: contentView)
+        content.bottomAnchor.constraint(
+            lessThanOrEqualTo: contentView.bottomAnchor,
+            constant: -WindowLayout.margin
+        ).isActive = true
 
         self.window = window
         desktopVersionField = desktopValue
         daemonVersionField = daemonValue
         websiteButton = website
+        self.iconView = iconView
         errorField = error
     }
 
@@ -143,7 +249,14 @@ public final class AboutWindowController: NSObject {
         generation += 1
         let current = generation
         loadTask?.cancel()
-        let client = self.client
+        guard let client = self.client else {
+            loadTask = nil
+            daemonVersion = MenuPresentation.unavailable
+            updateFields()
+            announce("Daemon version unavailable.")
+            return Task {}
+        }
+        announce("Loading daemon version.")
         let task = Task { @MainActor in
             do {
                 let response = try await client.ping()
@@ -155,6 +268,7 @@ public final class AboutWindowController: NSObject {
                 self.daemonVersion = response.version
                 self.errorMessage = nil
                 self.updateFields()
+                self.announce("Daemon version updated.")
             } catch is CancellationError {
                 return
             } catch {
@@ -162,6 +276,7 @@ public final class AboutWindowController: NSObject {
                 self.daemonVersion = MenuPresentation.unavailable
                 self.errorMessage = Self.sanitisedError(error)
                 self.updateFields()
+                self.announce(self.errorMessage ?? DaemonClientError.transportFailure.localizedDescription)
             }
         }
         loadTask = task

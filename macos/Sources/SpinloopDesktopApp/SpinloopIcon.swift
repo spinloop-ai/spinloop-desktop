@@ -1,7 +1,7 @@
 import AppKit
 
 public enum SpinloopIcon {
-    public static let accessibilityName = "Spinloop"
+    public static let accessibilityName = "Spinloop Desktop"
     private static let menuBarPointSize: CGFloat = 22
     private static let renderingScale: CGFloat = 4
 

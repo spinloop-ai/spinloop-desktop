@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Full-colour macOS app icon. The menu-bar template remains separate. -->
+  <defs>
+    <linearGradient id="tile-background" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#293832"/>
+      <stop offset="0.55" stop-color="#17231F"/>
+      <stop offset="1" stop-color="#0E1614"/>
+    </linearGradient>
+    <radialGradient id="tile-highlight" cx="50%" cy="28%" r="72%">
+      <stop offset="0" stop-color="#60756B" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#60756B" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="tile-clip">
+      <rect x="16" y="16" width="992" height="992" rx="220" ry="220"/>
+    </clipPath>
+    <mask id="central-opening" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#ffffff"/>
+      <rect x="372.364" y="372.364" width="279.273" height="279.273" rx="69.818" fill="#000000"/>
+    </mask>
+  </defs>
+  <g clip-path="url(#tile-clip)">
+    <rect x="16" y="16" width="992" height="992" fill="url(#tile-background)"/>
+    <rect x="16" y="16" width="992" height="992" fill="url(#tile-highlight)"/>
+    <g transform="translate(128 128) scale(0.75)">
+      <g mask="url(#central-opening)" fill="none" stroke="#F7FAF9" stroke-width="148.945" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M162.909 162.909L861.091 861.091M162.909 861.091L861.091 162.909"/>
+      </g>
+      <g fill="none" stroke="#35D0BA" stroke-width="65.164" stroke-linecap="round">
+        <path id="app-orbit-top" d="M338.909 140.773A409.455 409.455 0 0 1 685.091 140.773"/>
+        <path id="app-orbit-right" d="M883.227 338.909A409.455 409.455 0 0 1 883.227 685.091"/>
+        <path id="app-orbit-bottom" d="M685.091 883.227A409.455 409.455 0 0 1 338.909 883.227"/>
+        <path id="app-orbit-left" d="M140.773 685.091A409.455 409.455 0 0 1 140.773 338.909"/>
+      </g>
+    </g>
+  </g>
+</svg>
