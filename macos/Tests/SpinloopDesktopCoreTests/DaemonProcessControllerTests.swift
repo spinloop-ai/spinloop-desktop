@@ -11,6 +11,10 @@ private final class FakeDaemonProcess: DaemonProcess, @unchecked Sendable {
     private var terminateCountValue = 0
     private var killCountValue = 0
 
+    init(identifier: Int32 = 4242) {
+        identifierValue = identifier
+    }
+
     var processIdentifier: Int32 {
         lock.lock()
         defer { lock.unlock() }
@@ -81,11 +85,15 @@ private final class FakeDaemonProcess: DaemonProcess, @unchecked Sendable {
 }
 
 private final class FakeDaemonProcessLauncher: DaemonProcessLaunching, @unchecked Sendable {
-    let process: FakeDaemonProcess
+    private let launchHandler: (Int) throws -> any DaemonProcess
     private var launchesValue: [(URL, [String], [String: String])] = []
 
     init(process: FakeDaemonProcess) {
-        self.process = process
+        launchHandler = { _ in process }
+    }
+
+    init(launchHandler: @escaping (Int) throws -> any DaemonProcess) {
+        self.launchHandler = launchHandler
     }
 
     var launches: [(URL, [String], [String: String])] { launchesValue }
@@ -95,8 +103,74 @@ private final class FakeDaemonProcessLauncher: DaemonProcessLaunching, @unchecke
         arguments: [String],
         environment: [String: String]
     ) throws -> any DaemonProcess {
+        let attempt = launchesValue.count
         launchesValue.append((executableURL, arguments, environment))
-        return process
+        return try launchHandler(attempt)
+    }
+}
+
+private enum FakeDaemonLaunchError: Error {
+    case transient
+}
+
+private final class FakeMonotonicClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private let sleepHandler: (@Sendable (UInt64) async throws -> Void)?
+    private var nowValue: UInt64
+    private var sleepsValue: [UInt64] = []
+
+    init(
+        now: UInt64 = 0,
+        sleepHandler: (@Sendable (UInt64) async throws -> Void)? = nil
+    ) {
+        nowValue = now
+        self.sleepHandler = sleepHandler
+    }
+
+    var sleeps: [UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return sleepsValue
+    }
+
+    func monotonicNow() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return nowValue
+    }
+
+    func sleep(_ nanoseconds: UInt64) async throws {
+        recordSleep(nanoseconds)
+        if let sleepHandler {
+            try await sleepHandler(nanoseconds)
+        }
+        try Task.checkCancellation()
+    }
+
+    private func recordSleep(_ nanoseconds: UInt64) {
+        lock.lock()
+        sleepsValue.append(nanoseconds)
+        let (newNow, overflow) = nowValue.addingReportingOverflow(nanoseconds)
+        nowValue = overflow ? UInt64.max : newNow
+        lock.unlock()
+    }
+}
+
+private final class TaskCancellationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Error>?
+
+    func set(_ task: Task<Void, Error>) {
+        lock.lock()
+        self.task = task
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
     }
 }
 
@@ -129,7 +203,9 @@ struct DaemonProcessControllerTests {
             readinessTimeout: 0.2,
             readinessIntervalNanoseconds: 1_000_000,
             terminationTimeout: 0.03,
-            terminationPollIntervalNanoseconds: 1_000_000
+            terminationPollIntervalNanoseconds: 1_000_000,
+            startupRetryTimeoutNanoseconds: 100_000_000,
+            startupInitialBackoffNanoseconds: 1_000_000
         )
         try await controller.start(connection: connection(socketPath: socketPath))
         return (controller, launcher)
@@ -169,6 +245,238 @@ struct DaemonProcessControllerTests {
         #expect(controller.state == .idle)
     }
 
+    @Test func testStartRetriesTransientLaunchFailure() async throws {
+        let (directory, socketPath) = try temporarySocketPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let process = FakeDaemonProcess()
+        defer { process.finish() }
+        let launcher = FakeDaemonProcessLauncher { attempt in
+            if attempt == 0 { throw FakeDaemonLaunchError.transient }
+            return process
+        }
+        let controller = DaemonProcessController(
+            launcher: launcher,
+            readinessProbe: { _ in true },
+            readinessTimeout: 0.02,
+            readinessIntervalNanoseconds: 1_000_000,
+            startupRetryTimeoutNanoseconds: 100_000_000,
+            startupInitialBackoffNanoseconds: 1_000_000
+        )
+
+        try await controller.start(connection: connection(socketPath: socketPath))
+
+        #expect(controller.state == .running)
+        #expect(controller.processIdentifier == process.processIdentifier)
+        #expect(launcher.launches.count == 2)
+    }
+
+    @Test func testStartRetriesReadinessFailureWithANewOwnedChild() async throws {
+        let (directory, socketPath) = try temporarySocketPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let firstProcess = FakeDaemonProcess(identifier: 4001)
+        let secondProcess = FakeDaemonProcess(identifier: 4002)
+        defer { firstProcess.finish() }
+        defer { secondProcess.finish() }
+        let launcher = FakeDaemonProcessLauncher { attempt in
+            attempt == 0 ? firstProcess : secondProcess
+        }
+        let controller = DaemonProcessController(
+            launcher: launcher,
+            readinessProbe: { _ in launcher.launches.count > 1 },
+            readinessTimeout: 0.005,
+            readinessIntervalNanoseconds: 1_000_000,
+            startupRetryTimeoutNanoseconds: 100_000_000,
+            startupInitialBackoffNanoseconds: 1_000_000
+        )
+
+        try await controller.start(connection: connection(socketPath: socketPath))
+
+        #expect(controller.state == .running)
+        #expect(controller.processIdentifier == secondProcess.processIdentifier)
+        #expect(launcher.launches.count == 2)
+        #expect(firstProcess.terminateCount == 1)
+        #expect(secondProcess.terminateCount == 0)
+    }
+
+    @Test func testStartRetriesWhenChildExitsBeforeReadiness() async throws {
+        let (directory, socketPath) = try temporarySocketPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let firstProcess = FakeDaemonProcess(identifier: 4001)
+        let secondProcess = FakeDaemonProcess(identifier: 4002)
+        firstProcess.finish()
+        defer { secondProcess.finish() }
+        let launcher = FakeDaemonProcessLauncher { attempt in
+            attempt == 0 ? firstProcess : secondProcess
+        }
+        let controller = DaemonProcessController(
+            launcher: launcher,
+            readinessProbe: { _ in true },
+            readinessTimeout: 0.02,
+            readinessIntervalNanoseconds: 1_000_000,
+            startupRetryTimeoutNanoseconds: 100_000_000,
+            startupInitialBackoffNanoseconds: 1_000_000
+        )
+
+        try await controller.start(connection: connection(socketPath: socketPath))
+
+        #expect(controller.state == .running)
+        #expect(controller.processIdentifier == 4002)
+        #expect(launcher.launches.count == 2)
+        #expect(firstProcess.terminateCount == 0)
+        #expect(secondProcess.terminateCount == 0)
+    }
+
+    @Test func testBackoffDoublesCapsAtDeadlineAndExhausts() async throws {
+        let (directory, socketPath) = try temporarySocketPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let clock = FakeMonotonicClock()
+        let launcher = FakeDaemonProcessLauncher { _ in
+            throw FakeDaemonLaunchError.transient
+        }
+        let controller = DaemonProcessController(
+            launcher: launcher,
+            startupRetryTimeoutNanoseconds: 10,
+            startupInitialBackoffNanoseconds: 2,
+            monotonicNow: { clock.monotonicNow() },
+            sleep: { nanoseconds in try await clock.sleep(nanoseconds) }
+        )
+
+        do {
+            try await controller.start(connection: connection(socketPath: socketPath))
+            #expect(Bool(false), "Expected retry exhaustion")
+        } catch {
+            #expect(error as? DaemonProcessError == .startupFailed)
+        }
+        #expect(clock.sleeps == [2, 4, 4])
+        #expect(clock.monotonicNow() == 10)
+        #expect(launcher.launches.count == 3)
+        #expect(controller.state == .idle)
+        #expect(controller.processIdentifier == nil)
+    }
+
+    @Test func testCancellationDuringBackoffDoesNotRetry() async throws {
+        let (directory, socketPath) = try temporarySocketPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cancellationBox = TaskCancellationBox()
+        let clock = FakeMonotonicClock(sleepHandler: { _ in
+            cancellationBox.cancel()
+        })
+        let launcher = FakeDaemonProcessLauncher { _ in
+            throw FakeDaemonLaunchError.transient
+        }
+        let controller = DaemonProcessController(
+            launcher: launcher,
+            startupRetryTimeoutNanoseconds: 1_000_000,
+            startupInitialBackoffNanoseconds: 1_000,
+            monotonicNow: { clock.monotonicNow() },
+            sleep: { nanoseconds in try await clock.sleep(nanoseconds) }
+        )
+        let startTask = Task { @MainActor in
+            try await controller.start(connection: connection(socketPath: socketPath))
+        }
+        cancellationBox.set(startTask)
+
+        do {
+            try await startTask.value
+            #expect(Bool(false), "Expected cancellation")
+        } catch {
+            #expect(error is CancellationError)
+        }
+        #expect(clock.sleeps == [1_000])
+        #expect(launcher.launches.count == 1)
+        #expect(controller.state == .idle)
+        #expect(controller.processIdentifier == nil)
+    }
+
+    @Test func testDuplicateStartDoesNotLaunchAnotherChild() async throws {
+        let (directory, socketPath) = try temporarySocketPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let process = FakeDaemonProcess()
+        defer { process.finish() }
+        let (controller, launcher) = try await startController(
+            process: process,
+            socketPath: socketPath
+        )
+
+        do {
+            try await controller.start(connection: connection(socketPath: socketPath))
+            #expect(Bool(false), "Expected duplicate start refusal")
+        } catch {
+            #expect(error as? DaemonProcessError == .alreadyRunning)
+        }
+        #expect(launcher.launches.count == 1)
+    }
+
+    @Test func testRemainingSocketPreventsRetryAndIsNotRemoved() async throws {
+        let (directory, socketPath) = try temporarySocketPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let process = FakeDaemonProcess()
+        defer { process.finish() }
+        let launcher = FakeDaemonProcessLauncher(process: process)
+        let controller = DaemonProcessController(
+            launcher: launcher,
+            readinessProbe: { path in
+                FileManager.default.createFile(atPath: path, contents: Data("stale".utf8))
+                return false
+            },
+            readinessTimeout: 0.005,
+            readinessIntervalNanoseconds: 1_000_000,
+            startupRetryTimeoutNanoseconds: 100_000_000,
+            startupInitialBackoffNanoseconds: 1_000_000
+        )
+
+        do {
+            try await controller.start(connection: connection(socketPath: socketPath))
+            #expect(Bool(false), "Expected socket conflict")
+        } catch {
+            #expect(error as? DaemonProcessError == .socketAlreadyExists)
+        }
+        #expect(launcher.launches.count == 1)
+        #expect(process.terminateCount == 1)
+        #expect(FileManager.default.fileExists(atPath: socketPath))
+        #expect(controller.state == .idle)
+        #expect(controller.processIdentifier == nil)
+    }
+
+    @Test func testCancellationDuringReadinessDoesNotRetry() async throws {
+        let (directory, socketPath) = try temporarySocketPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let process = FakeDaemonProcess()
+        defer { process.finish() }
+        let launcher = FakeDaemonProcessLauncher(process: process)
+        let controller = DaemonProcessController(
+            launcher: launcher,
+            readinessProbe: { _ in
+                try await Task.sleep(nanoseconds: 50_000_000)
+                return false
+            },
+            readinessTimeout: 1,
+            readinessIntervalNanoseconds: 1_000_000,
+            startupRetryTimeoutNanoseconds: 1_000_000_000,
+            startupInitialBackoffNanoseconds: 1_000_000
+        )
+        let startTask = Task { @MainActor in
+            try await controller.start(connection: connection(socketPath: socketPath))
+        }
+        for _ in 0..<20 {
+            if launcher.launches.count == 1 { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        #expect(launcher.launches.count == 1)
+
+        startTask.cancel()
+        do {
+            try await startTask.value
+            #expect(Bool(false), "Expected cancellation")
+        } catch {
+            #expect(error is CancellationError)
+        }
+        #expect(launcher.launches.count == 1)
+        #expect(process.terminateCount == 1)
+        #expect(controller.state == .idle)
+        #expect(controller.processIdentifier == nil)
+    }
+
     @Test func testExistingSocketIsNotAdoptedOrRemoved() async throws {
         let (directory, socketPath) = try temporarySocketPath()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -198,7 +506,9 @@ struct DaemonProcessControllerTests {
             launcher: launcher,
             readinessProbe: { _ in false },
             readinessTimeout: 0.03,
-            readinessIntervalNanoseconds: 1_000_000
+            readinessIntervalNanoseconds: 1_000_000,
+            startupRetryTimeoutNanoseconds: 5_000_000,
+            startupInitialBackoffNanoseconds: 1_000_000
         )
 
         do {
