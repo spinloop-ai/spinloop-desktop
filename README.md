@@ -1,10 +1,27 @@
 # Spinloop Desktop
 
-Desktop companions for Spinloop, starting with a native macOS menu-bar app for local inference engine instances.
+Desktop companions for [Spinloop](https://spinloop.ai), starting with a native macOS menu-bar app for your local inference engines.
 
-## macOS menu-bar app
+## Why you'd want it
 
-The native app under [`macos/`](macos/) provides engine instance status and metrics, daemon-local alias controls, live log following, explicit config discovery for GUI and launchd processes, and safe start/stop controls. Alias resolution and engine credentials remain on the daemon.
+Spinloop engines are controlled from the terminal today. Spinloop Desktop puts them in your menu bar, so you can see what's running and stay in control without memorising commands or keeping a shell open.
+
+- **At-a-glance status** — see which engines are running, with live CPU, memory, GPU, generation-speed, and prompt gauges, plus sparklines when history is available.
+- **Start and stop from the menu bar** — launch engines from your existing Spinloop aliases, stop individual instances, or stop all engines behind a confirmation.
+- **Logs on demand** — view the recent log tail for any instance in a native window, or follow logs live as new output arrives.
+- **Safe with your setup** — connects to your existing Spinloop daemon over a local socket or HTTP(S). It starts its own daemon only when none is running and never stops daemons or engines it doesn't own. Aliases, credentials, and configuration stay on the daemon.
+
+Missing values are shown as unavailable and outdated data is labelled stale, never passed off as current.
+
+## Get it
+
+### Download for macOS
+
+Download `SpinloopDesktop.app.zip` from the [latest release](https://github.com/spinloop-ai/spinloop-desktop/releases/latest), unzip it, and open `SpinloopDesktop.app`. The app lives in your menu bar.
+
+You'll need a Mac and an existing [Spinloop](https://spinloop.ai) installation. On first launch the app connects to your local daemon automatically; use **Settings…** to point it at a different socket or a remote daemon URL.
+
+### Build from source
 
 ```sh
 cd macos
@@ -14,23 +31,11 @@ swift test
 open .build/release/SpinloopDesktop.app
 ```
 
-### Follow engine logs
+## Documentation
 
-Choose **View Logs…** for an engine, then select the **Follow Logs** checkbox. The window immediately scrolls to the latest line, then appends new output once per second. **Refresh** stays available whenever following is off—no background polling unless you ask for it.
-
-The app bundle is menu-bar-only (`LSUIElement=true`) and uses a Spinloop template icon. See the [macOS app guide](macos/README.md) for installation, launchd configuration, automatic daemon startup retries, status/metrics and log-following behaviour, and stop confirmation details.
-
-## OpenSpec development
-
-OpenSpec tooling requires Node.js 22.20 or later.
-
-```sh
-npm ci
-npx openspec validate --all --strict
-```
-
-OpenSpec specifications and proposed changes live in `openspec/`. Release configuration is in `since.yaml`, and release history is in `CHANGELOG.md`.
+- [macOS app guide](macos/README.md) — installation, settings, daemon connection, and behaviour in detail
+- [Development](docs/development.md) — building, testing, specifications, and releases
 
 ## License
 
-Apache-2.0. See `LICENSE`.
+Apache-2.0. See [LICENSE](LICENSE).
