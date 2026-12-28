@@ -169,6 +169,173 @@ struct LogWindowControllerTests {
         controller.toggleFollowing()
     }
 
+    @Test func testWindowResizeUpdatesWrapping() async throws {
+        let content = Array(repeating: "wrap ", count: 200).joined()
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(
+            content: content,
+            nextOffset: Int64(content.utf8.count),
+            size: Int64(content.utf8.count)
+        )
+        let controller = makeController(client)
+        await controller.show(instanceId: "engine-1").value
+        let window = try #require(controller.window)
+        let scrollView = try scrollView(for: controller)
+        let textView = try textView(for: controller)
+
+        func resize(to width: CGFloat) {
+            window.setContentSize(NSSize(width: width, height: 480))
+            window.contentView?.layoutSubtreeIfNeeded()
+            scrollView.layoutSubtreeIfNeeded()
+        }
+
+        func usedHeight() -> CGFloat {
+            guard let textContainer = textView.textContainer,
+                  let layoutManager = textView.layoutManager else { return 0 }
+            layoutManager.ensureLayout(for: textContainer)
+            return layoutManager.usedRect(for: textContainer).height
+        }
+
+        let initialHeight = usedHeight()
+        let initialWidth = textView.textContainer?.containerSize.width ?? 0
+
+        resize(to: 480)
+        let narrowHeight = usedHeight()
+        let narrowWidth = textView.textContainer?.containerSize.width ?? 0
+
+        #expect(narrowWidth < initialWidth)
+        #expect(abs(narrowWidth - scrollView.contentSize.width) < 2)
+        #expect(narrowHeight > initialHeight)
+        #expect(textView.string == content)
+
+        resize(to: 900)
+        let wideHeight = usedHeight()
+        let wideWidth = textView.textContainer?.containerSize.width ?? 0
+
+        #expect(wideWidth > narrowWidth)
+        #expect(abs(wideWidth - scrollView.contentSize.width) < 2)
+        #expect(wideHeight < narrowHeight)
+        #expect(textView.string == content)
+    }
+
+    @Test func testWindowDidResizeUsesCurrentClipWidth() async throws {
+        let content = Array(repeating: "wrap ", count: 200).joined()
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(
+            content: content,
+            nextOffset: Int64(content.utf8.count),
+            size: Int64(content.utf8.count)
+        )
+        let controller = makeController(client)
+        await controller.show(instanceId: "engine-1").value
+        let window = try #require(controller.window)
+        let scrollView = try scrollView(for: controller)
+        let textView = try textView(for: controller)
+
+        func resizeScrollView(to width: CGFloat) {
+            let oldSize = scrollView.frame.size
+            var frame = scrollView.frame
+            frame.size.width = width
+            scrollView.frame = frame
+            scrollView.resizeSubviews(withOldSize: oldSize)
+            controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        }
+
+        func usedHeight() -> CGFloat {
+            guard let textContainer = textView.textContainer,
+                  let layoutManager = textView.layoutManager else { return 0 }
+            layoutManager.ensureLayout(for: textContainer)
+            return layoutManager.usedRect(for: textContainer).height
+        }
+
+        let initialHeight = usedHeight()
+        resizeScrollView(to: 440)
+        let narrowHeight = usedHeight()
+        let expectedNarrowWidth = max(
+            0,
+            scrollView.contentSize.width - textView.textContainerInset.width * 2
+        )
+
+        #expect(abs(textView.frame.width - scrollView.contentSize.width) < 2)
+        #expect(abs((textView.textContainer?.size.width ?? 0) - expectedNarrowWidth) < 2)
+        #expect(narrowHeight > initialHeight)
+        #expect(textView.string == content)
+
+        resizeScrollView(to: 860)
+        let wideHeight = usedHeight()
+        let expectedWideWidth = max(
+            0,
+            scrollView.contentSize.width - textView.textContainerInset.width * 2
+        )
+
+        #expect(abs(textView.frame.width - scrollView.contentSize.width) < 2)
+        #expect(abs((textView.textContainer?.size.width ?? 0) - expectedWideWidth) < 2)
+        #expect(wideHeight < narrowHeight)
+        #expect(textView.isHorizontallyResizable == false)
+        #expect(textView.autoresizingMask.contains(.width))
+        #expect(textView.string == content)
+    }
+
+    @Test func testFollowAppendAfterResizeUsesCurrentWidth() async throws {
+        let initialContent = "initial " + Array(repeating: "wrap ", count: 200).joined()
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(
+            content: initialContent,
+            nextOffset: Int64(initialContent.utf8.count),
+            size: Int64(initialContent.utf8.count)
+        )
+        let controller = makeController(client, followingIntervalNanoseconds: 5_000_000)
+        await controller.show(instanceId: "engine-1").value
+        let window = try #require(controller.window)
+        let scrollView = try scrollView(for: controller)
+        let textView = try textView(for: controller)
+        var appendedContent = ""
+        client.logOffsetHandler = { _, offset in
+            guard !appendedContent.isEmpty else {
+                return LogsResponse(content: "", nextOffset: offset, size: offset)
+            }
+            let content = appendedContent
+            appendedContent = ""
+            return LogsResponse(
+                content: content,
+                nextOffset: offset + Int64(content.utf8.count),
+                size: offset + Int64(content.utf8.count)
+            )
+        }
+
+        func resize(to width: CGFloat) {
+            window.setContentSize(NSSize(width: width, height: 480))
+            window.contentView?.layoutSubtreeIfNeeded()
+            scrollView.layoutSubtreeIfNeeded()
+        }
+
+        let initialWidth = textView.textContainer?.containerSize.width ?? 0
+        controller.toggleFollowing()
+
+        resize(to: 480)
+        appendedContent = " narrow " + Array(repeating: "wrap ", count: 200).joined()
+        await waitUntil { controller.logText.contains("narrow") }
+        let narrowWidth = textView.textContainer?.containerSize.width ?? 0
+
+        #expect(narrowWidth < initialWidth)
+        #expect(
+            abs(narrowWidth - scrollView.contentSize.width) < 2,
+            "container \(narrowWidth), clip \(scrollView.contentSize.width), text \(textView.bounds.width), horizontal \(textView.isHorizontallyResizable)"
+        )
+
+        resize(to: 900)
+        appendedContent = " wide " + Array(repeating: "wrap ", count: 200).joined()
+        await waitUntil { controller.logText.contains("wide") }
+        let wideWidth = textView.textContainer?.containerSize.width ?? 0
+
+        #expect(wideWidth > narrowWidth)
+        #expect(abs(wideWidth - scrollView.contentSize.width) < 2)
+        #expect(textView.isHorizontallyResizable == false)
+        #expect(controller.logText.contains("narrow"))
+        #expect(controller.logText.contains("wide"))
+        controller.toggleFollowing()
+    }
+
     @Test func testIncrementalAppendPreservesTextAttributes() async throws {
         let client = FakeDaemonClient()
         client.logResponse = LogsResponse(content: "first", nextOffset: 5, size: 5)

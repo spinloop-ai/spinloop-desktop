@@ -114,6 +114,9 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
             let text = NSTextView(frame: scroll.contentView.bounds)
             text.isEditable = false
             text.isSelectable = true
+            text.isHorizontallyResizable = false
+            text.isVerticallyResizable = true
+            text.autoresizingMask = [.width]
             text.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
             text.textContainer?.widthTracksTextView = true
             scroll.documentView = text
@@ -277,6 +280,26 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         errorMessage = message
         logText = message
         updateText()
+    }
+
+    public func windowDidResize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              let textView,
+              let scrollView = textView.enclosingScrollView else { return }
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let width = scrollView.contentSize.width
+        var frame = textView.frame
+        frame.size.width = width
+        textView.frame = frame
+        if let textContainer = textView.textContainer {
+            var size = textContainer.size
+            size.width = max(0, width - textView.textContainerInset.width * 2)
+            textContainer.size = size
+        }
+        if isFollowing {
+            scrollToEnd()
+        }
     }
 
     public func windowWillClose(_ notification: Notification) {
