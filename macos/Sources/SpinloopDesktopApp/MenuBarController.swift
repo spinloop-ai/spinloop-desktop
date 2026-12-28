@@ -31,6 +31,7 @@ private struct EngineMenuItemMetadata {
 
     let engineIndex: Int
     let kind: Kind
+}
 
 private struct LifecycleMenuSnapshot: Equatable {
     let startVisible: Bool
