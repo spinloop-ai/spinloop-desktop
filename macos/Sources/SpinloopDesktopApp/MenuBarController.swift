@@ -2,12 +2,33 @@ import AppKit
 import SpinloopDesktopCore
 
 private struct EngineMenuSnapshot: Equatable {
+    let instanceID: String?
     let heading: String
     let identity: String
     let uptime: String
     let charts: [MetricChartRow]
     let metricLines: [String]
     let actionID: String?
+
+    func hasSameStructure(as other: EngineMenuSnapshot) -> Bool {
+        instanceID == other.instanceID &&
+            actionID == other.actionID &&
+            charts.map(\.label) == other.charts.map(\.label) &&
+            metricLines.count == other.metricLines.count
+    }
+}
+
+private struct EngineMenuItemMetadata {
+    enum Kind {
+        case heading
+        case identity
+        case uptime
+        case chart(label: String)
+        case metricLine(index: Int)
+    }
+
+    let engineIndex: Int
+    let kind: Kind
 }
 
 private struct MenuSnapshot: Equatable {
@@ -515,13 +536,86 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             pendingMenuSnapshot = nil
             return
         }
-        guard !isMenuOpen else {
-            pendingMenuSnapshot = snapshot
+        guard isMenuOpen else {
+            rebuildMenu()
+            renderedMenuSnapshot = snapshot
+            pendingMenuSnapshot = nil
             return
         }
-        rebuildMenu()
-        renderedMenuSnapshot = snapshot
-        pendingMenuSnapshot = nil
+        if let rendered = renderedMenuSnapshot,
+           canUpdateLiveEnginePresentation(from: rendered, to: snapshot),
+           updateLiveEnginePresentation(to: snapshot) {
+            renderedMenuSnapshot = snapshot
+            pendingMenuSnapshot = nil
+        } else {
+            pendingMenuSnapshot = snapshot
+        }
+    }
+
+    private func canUpdateLiveEnginePresentation(from rendered: MenuSnapshot, to snapshot: MenuSnapshot) -> Bool {
+        guard rendered.startEnabled == snapshot.startEnabled,
+              rendered.stopEnabled == snapshot.stopEnabled,
+              rendered.lifecycleMessage == snapshot.lifecycleMessage,
+              rendered.stale == snapshot.stale,
+              rendered.errorMessage == snapshot.errorMessage,
+              rendered.lastStartedInstanceID == snapshot.lastStartedInstanceID,
+              rendered.isDaemonConnected == snapshot.isDaemonConnected,
+              rendered.aliases == snapshot.aliases,
+              rendered.engines.count == snapshot.engines.count else {
+            return false
+        }
+        return zip(rendered.engines, snapshot.engines).allSatisfy { current, new in
+            current.hasSameStructure(as: new)
+        }
+    }
+
+    private func updateLiveEnginePresentation(to snapshot: MenuSnapshot) -> Bool {
+        guard snapshot.isDaemonConnected,
+              let enginesItem = menu.items.first(where: { $0.title.hasPrefix("Engines (") }),
+              let enginesMenu = enginesItem.submenu else {
+            return false
+        }
+        let presentationItems = enginesMenu.items.compactMap { item -> (item: NSMenuItem, metadata: EngineMenuItemMetadata)? in
+            guard let metadata = item.representedObject as? EngineMenuItemMetadata else { return nil }
+            return (item, metadata)
+        }
+        let expectedItemCount = snapshot.engines.reduce(0) { count, engine in
+            count + 3 + engine.charts.count + engine.metricLines.count
+        }
+        guard presentationItems.count == expectedItemCount else { return false }
+
+        var updates: [() -> Void] = []
+        for entry in presentationItems {
+            let item = entry.item
+            let metadata = entry.metadata
+            guard snapshot.engines.indices.contains(metadata.engineIndex) else { return false }
+            let engine = snapshot.engines[metadata.engineIndex]
+            switch metadata.kind {
+            case .heading:
+                updates.append { item.title = engine.heading }
+            case .identity:
+                updates.append { item.title = "Identity: \(engine.identity)" }
+            case .uptime:
+                updates.append { item.title = "Uptime: \(engine.uptime)" }
+            case .chart(let label):
+                guard let row = engine.charts.first(where: { $0.label == label }),
+                      let chartView = item.view as? MetricChartView else {
+                    return false
+                }
+                updates.append {
+                    item.title = row.label
+                    chartView.update(with: row)
+                }
+            case .metricLine(let index):
+                guard engine.metricLines.indices.contains(index) else { return false }
+                let line = engine.metricLines[index]
+                updates.append { item.title = line }
+            }
+        }
+
+        enginesItem.title = "Engines (\(snapshot.runningCount) running)"
+        updates.forEach { $0() }
+        return true
     }
 
     private func makeMenuSnapshot() -> MenuSnapshot {
@@ -548,6 +642,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : id
             }
             return EngineMenuSnapshot(
+                instanceID: instance.instanceId,
                 heading: "\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))",
                 identity: MenuPresentation.identity(instance, instanceMetrics),
                 uptime: MenuPresentation.uptime(instance, instanceMetrics),
@@ -616,22 +711,42 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             if instances.isEmpty {
                 enginesMenu.addItem(disabledItem("No engine instances"))
             } else {
-                for instance in instances {
+                for (engineIndex, instance) in instances.enumerated() {
                     let instanceMetrics = instance.instanceId.flatMap { metrics[$0] }
-                    enginesMenu.addItem(disabledItem("\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))"))
-                    enginesMenu.addItem(disabledItem("Identity: \(MenuPresentation.identity(instance, instanceMetrics))"))
-                    enginesMenu.addItem(disabledItem("Uptime: \(MenuPresentation.uptime(instance, instanceMetrics))"))
+                    enginesMenu.addItem(enginePresentationItem(
+                        title: "\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))",
+                        engineIndex: engineIndex,
+                        kind: .heading
+                    ))
+                    enginesMenu.addItem(enginePresentationItem(
+                        title: "Identity: \(MenuPresentation.identity(instance, instanceMetrics))",
+                        engineIndex: engineIndex,
+                        kind: .identity
+                    ))
+                    enginesMenu.addItem(enginePresentationItem(
+                        title: "Uptime: \(MenuPresentation.uptime(instance, instanceMetrics))",
+                        engineIndex: engineIndex,
+                        kind: .uptime
+                    ))
                     for row in MetricChartPresentation.rows(instanceMetrics) {
                         let chartItem = NSMenuItem(title: row.label, action: nil, keyEquivalent: "")
                         chartItem.isEnabled = false
+                        chartItem.representedObject = EngineMenuItemMetadata(
+                            engineIndex: engineIndex,
+                            kind: .chart(label: row.label)
+                        )
                         chartItem.view = MetricChartView(
                             frame: NSRect(x: 0, y: 0, width: 360, height: 54),
                             row: row
                         )
                         enginesMenu.addItem(chartItem)
                     }
-                    for line in MenuPresentation.metricsLines(instanceMetrics).filter({ !MetricChartPresentation.isResourceMetricLine($0) }) {
-                        enginesMenu.addItem(disabledItem(line))
+                    for (lineIndex, line) in MenuPresentation.metricsLines(instanceMetrics).filter({ !MetricChartPresentation.isResourceMetricLine($0) }).enumerated() {
+                        enginesMenu.addItem(enginePresentationItem(
+                            title: line,
+                            engineIndex: engineIndex,
+                            kind: .metricLine(index: lineIndex)
+                        ))
                     }
                     if let id = instance.instanceId, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         let stop = NSMenuItem(title: "Stop \(id)", action: #selector(stopInstanceItem(_:)), keyEquivalent: "")
@@ -705,6 +820,16 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private func disabledItem(_ title: String) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.isEnabled = false
+        return item
+    }
+
+    private func enginePresentationItem(
+        title: String,
+        engineIndex: Int,
+        kind: EngineMenuItemMetadata.Kind
+    ) -> NSMenuItem {
+        let item = disabledItem(title)
+        item.representedObject = EngineMenuItemMetadata(engineIndex: engineIndex, kind: kind)
         return item
     }
 

@@ -30,8 +30,19 @@ public final class MetricChartView: NSView, NSSecureCoding {
         super.encode(with: coder)
     }
 
+    public func update(with row: MetricChartRow) {
+        guard self.row != row else { return }
+        self.row = row
+        updateToolTip()
+        needsDisplay = true
+    }
+
     private func configure() {
         autoresizingMask = .width
+        updateToolTip()
+    }
+
+    private func updateToolTip() {
         toolTip = "\(row.label): \(row.currentText ?? MenuPresentation.unavailable)"
     }
 
