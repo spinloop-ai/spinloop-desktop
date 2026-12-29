@@ -214,9 +214,15 @@ struct MetricChartViewTests {
 
         let data = try #require(image.tiffRepresentation)
         let bitmap = try #require(NSBitmapImageRep(data: data))
-        let gauge = try #require(bitmap.colorAt(x: 20, y: 26))
-        let yellowPoint = try #require(bitmap.colorAt(x: 180, y: 37))
-        let redPoint = try #require(bitmap.colorAt(x: 352, y: 36))
+        // lockFocus renders at the display's backing scale (2x on Retina), so
+        // sample coordinates must scale with the bitmap. The image context is
+        // also vertically flipped relative to the view, which the sample
+        // coordinates already account for.
+        let scaleX = bitmap.pixelsWide / Int(view.bounds.width)
+        let scaleY = bitmap.pixelsHigh / Int(view.bounds.height)
+        let gauge = try #require(bitmap.colorAt(x: 20 * scaleX, y: 26 * scaleY))
+        let yellowPoint = try #require(bitmap.colorAt(x: 180 * scaleX, y: 37 * scaleY))
+        let redPoint = try #require(bitmap.colorAt(x: 352 * scaleX, y: 36 * scaleY))
         #expect(isRed(gauge))
         #expect(isYellow(yellowPoint))
         #expect(isRed(redPoint))
@@ -231,7 +237,11 @@ struct MetricChartViewTests {
 
     private func isYellow(_ color: NSColor) -> Bool {
         let rgb = color.usingColorSpace(.deviceRGB) ?? color
-        return rgb.redComponent > 0.8 && rgb.greenComponent > 0.5 && rgb.blueComponent < 0.35
+        // Wide-gamut displays can render systemYellow with a blue component
+        // around 0.35 after conversion, so compare blue relative to the
+        // red/green channels instead of an absolute cutoff.
+        return rgb.redComponent > 0.8 && rgb.greenComponent > 0.5 &&
+            rgb.blueComponent < min(rgb.redComponent, rgb.greenComponent) * 0.5
     }
 
     private func makeRow(
