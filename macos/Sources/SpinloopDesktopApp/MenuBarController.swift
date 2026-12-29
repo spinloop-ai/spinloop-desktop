@@ -33,6 +33,15 @@ private struct EngineMenuItemMetadata {
     let kind: Kind
 }
 
+private struct MachineMenuItemMetadata {
+    enum Kind {
+        case heading
+        case chart(label: String)
+    }
+
+    let kind: Kind
+}
+
 private struct LifecycleMenuSnapshot: Equatable {
     let startVisible: Bool
     let stopVisible: Bool
@@ -71,6 +80,7 @@ private struct MenuSnapshot: Equatable {
     let lastStartedInstanceID: String?
     let isDaemonConnected: Bool
     let runningCount: Int
+    let machineCharts: [MetricChartRow]
     let engines: [EngineMenuSnapshot]
     let aliases: [Alias]
 
@@ -82,6 +92,7 @@ private struct MenuSnapshot: Equatable {
             lastStartedInstanceID == other.lastStartedInstanceID &&
             isDaemonConnected == other.isDaemonConnected &&
             runningCount == other.runningCount &&
+            machineCharts == other.machineCharts &&
             engines == other.engines &&
             aliasMenuSignatures(aliases) == aliasMenuSignatures(other.aliases)
     }
@@ -696,6 +707,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
               rendered.lastStartedInstanceID == snapshot.lastStartedInstanceID,
               rendered.isDaemonConnected == snapshot.isDaemonConnected,
               aliasMenuSignatures(rendered.aliases) == aliasMenuSignatures(snapshot.aliases),
+              rendered.machineCharts.map(\.label) == snapshot.machineCharts.map(\.label),
               rendered.engines.count == snapshot.engines.count else {
             return false
         }
@@ -710,16 +722,33 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
               let enginesMenu = enginesItem.submenu else {
             return false
         }
+        let machineItems = enginesMenu.items.compactMap { item -> (item: NSMenuItem, metadata: MachineMenuItemMetadata)? in
+            guard let metadata = item.representedObject as? MachineMenuItemMetadata else { return nil }
+            return (item, metadata)
+        }
         let presentationItems = enginesMenu.items.compactMap { item -> (item: NSMenuItem, metadata: EngineMenuItemMetadata)? in
             guard let metadata = item.representedObject as? EngineMenuItemMetadata else { return nil }
             return (item, metadata)
         }
-        let expectedItemCount = snapshot.engines.reduce(0) { count, engine in
+        let expectedMachineItemCount = snapshot.machineCharts.isEmpty ? 0 : 1 + snapshot.machineCharts.count
+        let expectedEngineItemCount = snapshot.engines.reduce(0) { count, engine in
             count + 3 + engine.charts.count + engine.metricLines.count
         }
-        guard presentationItems.count == expectedItemCount else { return false }
+        guard machineItems.count == expectedMachineItemCount,
+              presentationItems.count == expectedEngineItemCount else { return false }
 
         var updates: [() -> Void] = []
+        for entry in machineItems {
+            guard case .chart(let label) = entry.metadata.kind else { continue }
+            guard let row = snapshot.machineCharts.first(where: { $0.label == label }),
+                  let chartView = entry.item.view as? MetricChartView else {
+                return false
+            }
+            updates.append {
+                entry.item.title = row.label
+                chartView.update(with: row)
+            }
+        }
         for entry in presentationItems {
             let item = entry.item
             let metadata = entry.metadata
@@ -888,12 +917,16 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 heading: "\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))",
                 identity: MenuPresentation.identity(instance, instanceMetrics),
                 uptime: MenuPresentation.uptime(instance, instanceMetrics),
-                charts: MetricChartPresentation.rows(instanceMetrics),
+                charts: MetricChartPresentation.engineRows(instanceMetrics),
                 metricLines: MenuPresentation.metricsLines(instanceMetrics),
                 actionID: actionID,
                 harnessLaunchable: HarnessLaunch.make(instance: instance, metrics: instanceMetrics) != nil
             )
         }
+
+        let machineCharts = isDaemonConnected
+            ? MetricChartPresentation.machineRows(instances.map { $0.instanceId.flatMap { metrics[$0] } })
+            : []
 
         return MenuSnapshot(
             lifecycle: lifecycle,
@@ -904,6 +937,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             lastStartedInstanceID: lastStartedInstanceID,
             isDaemonConnected: isDaemonConnected,
             runningCount: isDaemonConnected ? instances.filter { $0.state.isRunning }.count : 0,
+            machineCharts: machineCharts,
             engines: isDaemonConnected ? engineSnapshots : [],
             aliases: isDaemonConnected ? aliases : []
         )
@@ -944,6 +978,20 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             enginesItem.isEnabled = true
             let enginesMenu = NSMenu(title: "Engines")
             enginesMenu.delegate = self
+            if !snapshot.machineCharts.isEmpty {
+                enginesMenu.addItem(machinePresentationItem(title: "Machine", kind: .heading))
+                for row in snapshot.machineCharts {
+                    let chartItem = NSMenuItem(title: row.label, action: nil, keyEquivalent: "")
+                    chartItem.isEnabled = false
+                    chartItem.representedObject = MachineMenuItemMetadata(kind: .chart(label: row.label))
+                    chartItem.view = MetricChartView(
+                        frame: NSRect(x: 0, y: 0, width: 360, height: 54),
+                        row: row
+                    )
+                    enginesMenu.addItem(chartItem)
+                }
+                enginesMenu.addItem(NSMenuItem.separator())
+            }
             if instances.isEmpty {
                 enginesMenu.addItem(disabledItem("No engine instances"))
             } else {
@@ -964,7 +1012,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                         engineIndex: engineIndex,
                         kind: .uptime
                     ))
-                    for row in MetricChartPresentation.rows(instanceMetrics) {
+                    for row in MetricChartPresentation.engineRows(instanceMetrics) {
                         let chartItem = NSMenuItem(title: row.label, action: nil, keyEquivalent: "")
                         chartItem.isEnabled = false
                         chartItem.representedObject = EngineMenuItemMetadata(
@@ -1082,6 +1130,12 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     ) -> NSMenuItem {
         let item = disabledItem(title)
         item.representedObject = EngineMenuItemMetadata(engineIndex: engineIndex, kind: kind)
+        return item
+    }
+
+    private func machinePresentationItem(title: String, kind: MachineMenuItemMetadata.Kind) -> NSMenuItem {
+        let item = disabledItem(title)
+        item.representedObject = MachineMenuItemMetadata(kind: kind)
         return item
     }
 

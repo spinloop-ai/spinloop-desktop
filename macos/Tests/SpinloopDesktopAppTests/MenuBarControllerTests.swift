@@ -77,6 +77,7 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     var listError: Error?
     var metricsError: Error?
     var metricsResponse = EngineMetrics()
+    var metricsHandler: ((String) async throws -> EngineMetrics)?
     var listDelayNanoseconds: UInt64 = 0
     var aliasStartError: Error?
     var aliasStartResponse = AliasStartResponse(instanceId: "new-instance", state: .running)
@@ -159,6 +160,9 @@ final class FakeDaemonClient: DaemonClient, @unchecked Sendable {
     }
 
     func metrics(instanceId: String) async throws -> EngineMetrics {
+        if let metricsHandler {
+            return try await metricsHandler(instanceId)
+        }
         if let metricsError { throw metricsError }
         return metricsResponse
     }
@@ -1524,6 +1528,108 @@ struct MenuBarControllerTests {
             #expect(item.toolTip == view.accessibilitySummary)
             #expect(view.isAccessibilityElement())
         }
+    }
+
+    @Test func testMachineSectionAppearsOnceAboveEngineSections() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "one", state: .running),
+            EngineInstance(instanceId: "two", state: .running)
+        ]
+        client.metricsResponse = EngineMetrics(
+            cpu: CpuStat(utilization: 25),
+            speed: 12.5,
+            history: [HistorySample(time: 1, cpu: 10)]
+        )
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        let enginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let enginesMenu = try #require(enginesItem.submenu)
+        let items = enginesMenu.items
+        #expect(items.first?.title == "Machine")
+        #expect(items[1].title == "CPU")
+        #expect(items[1].view is MetricChartView)
+        #expect(items[2].isSeparatorItem)
+
+        // Host rows appear once in the machine section; each engine keeps only
+        // its own speed chart below.
+        let chartViews = items.compactMap { $0.view as? MetricChartView }
+        #expect(chartViews.filter { $0.row.label == "CPU" }.count == 1)
+        #expect(chartViews.filter { $0.row.label == "Speed" }.count == 2)
+        #expect(items.contains { $0.title == "one — running" })
+        #expect(items.contains { $0.title == "two — running" })
+    }
+
+    @Test func testNoMachineDataOmitsMachineSection() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics()
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        let enginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let enginesMenu = try #require(enginesItem.submenu)
+        #expect(!enginesMenu.items.contains { $0.title == "Machine" })
+        #expect(enginesMenu.items.first?.title == "one — running")
+        #expect(enginesMenu.items.compactMap { $0.view as? MetricChartView }.isEmpty)
+    }
+
+    @Test func testMachineChartUpdatesLiveWhileSubmenuOpen() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 10))
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+
+        controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalEnginesMenu)
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 90))
+        await controller.refresh().value
+
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+        let cpuChart = try #require(
+            originalEnginesMenu.items.compactMap { $0.view as? MetricChartView }.first { $0.row.label == "CPU" }
+        )
+        #expect(cpuChart.row.current == 90)
+    }
+
+    @Test func testMachineRowAppearingDefersRebuildUntilClose() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 10))
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+        #expect(!originalEnginesMenu.items.contains { $0.title == "GPU 0" })
+
+        controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalEnginesMenu)
+        client.metricsResponse = EngineMetrics(
+            gpus: [GpuStat(index: 0, utilization: 50)],
+            cpu: CpuStat(utilization: 90)
+        )
+        await controller.refresh().value
+
+        // The GPU row changes the machine section's structure, so the open
+        // menu keeps its original items and values until all menus close.
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+        #expect(!originalEnginesMenu.items.contains { $0.title == "GPU 0" })
+        let cpuChart = try #require(
+            originalEnginesMenu.items.compactMap { $0.view as? MetricChartView }.first { $0.row.label == "CPU" }
+        )
+        #expect(cpuChart.row.current == 10)
+
+        controller.menuDidClose(originalEnginesMenu)
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+        let updatedEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+        let updatedCharts = updatedEnginesItem.submenu?.items.compactMap { $0.view as? MetricChartView } ?? []
+        #expect(updatedCharts.map { $0.row.label } == ["CPU", "GPU 0"])
+        #expect(updatedCharts.contains { $0.row.label == "CPU" && $0.row.current == 90 })
     }
 
     @Test func testAliasStartUsesOnlyAliasNameAndSurfacesSanitisedFailure() async throws {
