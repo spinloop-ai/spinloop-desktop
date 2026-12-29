@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Engine submenu presents inline metrics charts
-The **Engines** submenu SHALL present machine-level CPU, memory, and GPU gauges and retained-history sparklines once, at the top of the submenu, above the per-engine sections. Machine history SHALL merge the retained history of every reported engine by timestamp, showing each timestamp once across the union of the engines' windows. Each per-engine section SHALL present only that engine's speed and prompt charts alongside its identity, uptime, and supplementary text. Rows with neither current nor non-nil history data SHALL be omitted. Supplementary text SHALL appear only when available, without duplicating chart-backed resources. Partial gaps SHALL never become zero.
+The **Engines** submenu SHALL present machine-level CPU, memory, and GPU charts once, at the top above the per-engine sections, with machine history merging every reported engine's retained history by timestamp so each timestamp appears once. Each per-engine section SHALL present only that engine's speed and prompt charts alongside its identity, uptime, and supplementary text. Rows with neither current nor non-nil history SHALL be omitted, and partial gaps SHALL never become zero.
 
 #### Scenario: Machine charts appear once above the engine sections
 - **WHEN** the connected daemon reports two running engines
