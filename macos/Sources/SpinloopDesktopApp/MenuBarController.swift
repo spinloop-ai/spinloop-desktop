@@ -847,22 +847,28 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         return announcementSignature(previous) != announcementSignature(snapshot)
     }
 
-    private func announcementSignature(_ snapshot: MenuSnapshot) -> [EngineAnnouncementSignature] {
-        snapshot.engines.map {
-            EngineAnnouncementSignature(
-                heading: $0.heading,
-                identity: $0.identity,
-                charts: $0.charts,
-                metricLines: $0.metricLines,
-                actionID: $0.actionID
-            )
-        }
+    private func announcementSignature(_ snapshot: MenuSnapshot) -> ([EngineAnnouncementSignature], [MetricChartRow]) {
+        (
+            snapshot.engines.map {
+                EngineAnnouncementSignature(
+                    heading: $0.heading,
+                    identity: $0.identity,
+                    charts: $0.charts,
+                    metricLines: $0.metricLines,
+                    actionID: $0.actionID
+                )
+            },
+            snapshot.machineCharts
+        )
     }
 
-    private func metricSignature(_ snapshot: MenuSnapshot) -> [EngineMetricSignature] {
-        snapshot.engines.map {
-            EngineMetricSignature(charts: $0.charts, metricLines: $0.metricLines)
-        }
+    private func metricSignature(_ snapshot: MenuSnapshot) -> ([EngineMetricSignature], [MetricChartRow]) {
+        (
+            snapshot.engines.map {
+                EngineMetricSignature(charts: $0.charts, metricLines: $0.metricLines)
+            },
+            snapshot.machineCharts
+        )
     }
 
     private func makeMenuSnapshot() -> MenuSnapshot {
@@ -984,10 +990,13 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                     let chartItem = NSMenuItem(title: row.label, action: nil, keyEquivalent: "")
                     chartItem.isEnabled = false
                     chartItem.representedObject = MachineMenuItemMetadata(kind: .chart(label: row.label))
-                    chartItem.view = MetricChartView(
+                    let chartView = MetricChartView(
                         frame: NSRect(x: 0, y: 0, width: 360, height: 54),
                         row: row
                     )
+                    chartItem.view = chartView
+                    chartItem.toolTip = chartView.accessibilitySummary
+                    chartItem.setAccessibilityLabel(chartView.accessibilitySummary)
                     enginesMenu.addItem(chartItem)
                 }
                 enginesMenu.addItem(NSMenuItem.separator())
