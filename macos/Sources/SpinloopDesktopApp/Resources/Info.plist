@@ -7,7 +7,7 @@
     <key>CFBundleExecutable</key>
     <string>SpinloopDesktop</string>
     <key>CFBundleIconFile</key>
-    <string>SpinloopIcon</string>
+    <string>SpinloopAppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>ai.spinloop.desktop</string>
     <key>CFBundleInfoDictionaryVersion</key>

@@ -17,12 +17,13 @@ struct WindowPresentationTests {
         window.title = "Test window"
         let presentation = WindowPresentation(
             activate: { events.append("activate") },
-            orderFront: { window in events.append("front:\(window.title)") }
+            orderFront: { window in events.append("front:\(window.title)") },
+            center: { window in events.append("center:\(window.title)") }
         )
 
         presentation.present(window)
 
-        #expect(events == ["activate", "front:Test window"])
+        #expect(events == ["activate", "center:Test window", "front:Test window"])
     }
 
     @Test func testSettingsReusesWindowWhenPresentedAgain() throws {
@@ -69,9 +70,11 @@ struct WindowPresentationTests {
 
     @Test func testMenuControllerSharesWindowPresentation() async throws {
         var presentations = 0
+        var centeredWindows: [NSWindow] = []
         let presentation = WindowPresentation(
             activate: { },
-            orderFront: { _ in presentations += 1 }
+            orderFront: { _ in presentations += 1 },
+            center: { centeredWindows.append($0) }
         )
         let controller = MenuBarController(
             client: FakeDaemonClient(),
@@ -83,6 +86,13 @@ struct WindowPresentationTests {
         await controller.aboutWindowController?.show().value
 
         #expect(presentations == 3)
+        #expect(centeredWindows.count == 3)
+        let settingsWindow = try #require(controller.settingsWindowController?.window)
+        let logsWindow = try #require(controller.logWindowController?.window)
+        let aboutWindow = try #require(controller.aboutWindowController?.window)
+        #expect(centeredWindows[0] === settingsWindow)
+        #expect(centeredWindows[1] === logsWindow)
+        #expect(centeredWindows[2] === aboutWindow)
     }
 
     @Test func testAboutReusesWindowWhenPresentedAgain() async throws {

@@ -18,6 +18,10 @@ struct MetricChartViewTests {
         #expect(view.row == row)
         #expect(view.toolTip?.contains("CPU: 50%") == true)
         #expect(view.accessibilityLabel()?.contains("CPU: 50%") == true)
+        #expect(view.accessibilitySummary.contains("range 10%–90%"))
+        #expect(view.accessibilitySummary.contains("trend rising"))
+        #expect(view.accessibilitySummary.contains("1 missing sample"))
+        #expect(view.accessibilityRole() == .image)
         #expect(view.autoresizingMask.contains(.width))
     }
 
@@ -51,8 +55,10 @@ struct MetricChartViewTests {
         view.update(with: updatedRow)
 
         #expect(view.row == updatedRow)
-        #expect(view.toolTip == "CPU: 90%")
-        #expect(view.accessibilityLabel() == "CPU: 90%")
+        #expect(view.toolTip?.contains("CPU: 90%") == true)
+        #expect(view.accessibilityLabel()?.contains("CPU: 90%") == true)
+        #expect(view.accessibilitySummary.contains("range 10%–90%"))
+        #expect(view.accessibilitySummary.contains("trend rising"))
         #expect(view.needsDisplay)
     }
 
@@ -85,6 +91,36 @@ struct MetricChartViewTests {
         #expect(corner.alphaComponent == 0)
     }
 
+    @Test func testSpeedChartAccessibilitySummaryUsesUnits() {
+        let row = MetricChartRow(
+            label: "Speed",
+            current: 5,
+            currentText: "5.0 tokens/s",
+            samples: [1, 3, 2],
+            maximum: 5,
+            unit: .tokensPerSecond
+        )
+        let view = MetricChartView(frame: NSRect(x: 0, y: 0, width: 360, height: 54), row: row)
+        #expect(view.accessibilitySummary.contains("Speed: 5.0 tokens/s"))
+        #expect(view.accessibilitySummary.contains("range 1.0 tokens/s–3.0 tokens/s"))
+        #expect(view.accessibilitySummary.contains("trend falling"))
+    }
+
+    @Test func testChartTrendUsesLatestValidSamplesAndReportsTrailingGaps() {
+        let row = MetricChartRow(
+            label: "CPU",
+            current: 20,
+            currentText: "20%",
+            samples: [10, 30, 20, nil],
+            maximum: 100,
+            unit: .percent
+        )
+        let view = MetricChartView(frame: NSRect(x: 0, y: 0, width: 360, height: 54), row: row)
+        #expect(view.accessibilitySummary.contains("range 10%–30%"))
+        #expect(view.accessibilitySummary.contains("trend falling"))
+        #expect(view.accessibilitySummary.contains("1 missing sample"))
+    }
+
     @Test func testChartViewArchivesAndRestoresItsRow() throws {
         let row = MetricChartRow(
             label: "CPU",
@@ -112,6 +148,9 @@ struct MetricChartViewTests {
         let view = MetricChartView(frame: NSRect(x: 0, y: 0, width: 360, height: 54), row: row)
         #expect(view.toolTip?.contains("Unavailable") == true)
         #expect(view.toolTip?.contains("0%") != true)
+        #expect(view.accessibilitySummary.contains("history unavailable"))
+        #expect(view.accessibilitySummary.contains("1 missing sample"))
+        #expect(view.accessibilitySummary.contains("0%") == false)
     }
 
     @Test func testGaugeColoursMatchSpinloopThresholds() {

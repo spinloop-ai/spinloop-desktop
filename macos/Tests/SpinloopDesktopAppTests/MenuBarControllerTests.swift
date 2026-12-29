@@ -275,6 +275,10 @@ private final class FakeDaemonProcessController: DaemonProcessControlling, @unch
     }
 }
 
+@MainActor private func testWindowPresentation() -> WindowPresentation {
+    WindowPresentation(activate: {}, orderFront: { _ in })
+}
+
 @Suite(.serialized)
 @MainActor
 struct MenuBarControllerTests {
@@ -285,19 +289,22 @@ struct MenuBarControllerTests {
         connection: ResolvedDaemonConnection? = nil,
         daemonProcessController: (any DaemonProcessControlling)? = nil,
         daemonTransport: (any HTTPTransport)? = nil,
-        aboutWindowController: AboutWindowController? = nil
+        aboutWindowController: AboutWindowController? = nil,
+        announce: ((String) -> Bool)? = nil
     ) -> (MenuBarController, FakeDaemonClient, UserDefaults) {
         let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
         let controller = MenuBarController(
             client: client,
             defaults: defaults,
             environment: [:],
+            announce: announce ?? { _ in true },
             pollingIntervalNanoseconds: pollingIntervalNanoseconds,
             daemonTransport: daemonTransport,
             logWindowController: logWindowController,
             connection: connection,
             daemonProcessController: daemonProcessController,
-            aboutWindowController: aboutWindowController
+            aboutWindowController: aboutWindowController,
+            windowPresentation: testWindowPresentation()
         )
         return (controller, client, defaults)
     }
@@ -414,6 +421,7 @@ struct MenuBarControllerTests {
         let controller = MenuBarController(
             defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
             environment: [:],
+            announce: { _ in true },
             daemonTransport: transport,
             connection: connection,
             daemonProcessController: lifecycle
@@ -446,6 +454,7 @@ struct MenuBarControllerTests {
         let controller = MenuBarController(
             defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
             environment: [:],
+            announce: { _ in true },
             daemonTransport: transport,
             connection: connection,
             daemonProcessController: lifecycle
@@ -474,6 +483,7 @@ struct MenuBarControllerTests {
             let controller = MenuBarController(
                 defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
                 environment: [:],
+                announce: { _ in true },
                 daemonTransport: transport,
                 connection: connection,
                 daemonProcessController: lifecycle
@@ -511,6 +521,7 @@ struct MenuBarControllerTests {
         let controller = MenuBarController(
             defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
             environment: [:],
+            announce: { _ in true },
             daemonTransport: transport,
             connection: connection,
             daemonProcessController: lifecycle
@@ -539,6 +550,7 @@ struct MenuBarControllerTests {
         let remoteController = MenuBarController(
             defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
             environment: [:],
+            announce: { _ in true },
             daemonTransport: transport,
             connection: remoteConnection,
             daemonProcessController: lifecycle
@@ -556,6 +568,7 @@ struct MenuBarControllerTests {
         let localController = MenuBarController(
             defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
             environment: [:],
+            announce: { _ in true },
             daemonTransport: transport,
             connection: localConnection,
             daemonProcessController: lifecycle
@@ -575,11 +588,14 @@ struct MenuBarControllerTests {
         let controller = MenuBarController(
             defaults: defaults,
             environment: ["SPINLOOP_CONFIG_DIR": "/tmp/config"],
+            announce: { _ in true },
             daemonTransport: transport,
-            settingsWindowOpener: { _ in }
+            settingsWindowOpener: { _ in },
+            windowPresentation: testWindowPresentation()
         )
         await controller.refresh().value
-        #expect(allMenuItems(controller.menu).contains { $0.title == "Settings…" })
+        let settingsItem = try #require(allMenuItems(controller.menu).first { $0.title == "Settings…" })
+        #expect(settingsItem.keyEquivalent == ",")
         #expect(!allMenuItems(controller.menu).contains { $0.title == "Choose Config Directory…" })
         let settings = try #require(controller.settingsWindowController)
         settings.show()
@@ -600,7 +616,9 @@ struct MenuBarControllerTests {
         let controller = MenuBarController(
             defaults: defaults,
             environment: [:],
-            daemonTransport: transport
+            announce: { _ in true },
+            daemonTransport: transport,
+            windowPresentation: testWindowPresentation()
         )
         let about = try #require(controller.aboutWindowController)
         let connection = ResolvedDaemonConnection(
@@ -705,6 +723,7 @@ struct MenuBarControllerTests {
         let controller = MenuBarController(
             defaults: defaults,
             environment: [:],
+            announce: { _ in true },
             daemonTransport: transport
         )
 
@@ -722,6 +741,7 @@ struct MenuBarControllerTests {
         let controller = MenuBarController(
             defaults: defaults,
             environment: [:],
+            announce: { _ in true },
             daemonTransport: transport
         )
 
@@ -762,20 +782,28 @@ struct MenuBarControllerTests {
         #expect(client.pingCount == pingCountBeforeAbout + 1)
     }
 
-    @Test func testAboutDoesNotPingInvalidFallbackConnection() async {
+    @Test func testAboutOpensWithoutPingingInvalidFallbackConnection() async throws {
         let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
         defaults.set("http://daemon.example.com:4242", forKey: AppSettings.daemonURLKey)
         let transport = ControllerTransport()
         let controller = MenuBarController(
             defaults: defaults,
             environment: [:],
-            daemonTransport: transport
+            announce: { _ in true },
+            daemonTransport: transport,
+            windowPresentation: testWindowPresentation()
         )
 
         await controller.showAbout().value
 
+        let about = try #require(controller.aboutWindowController)
         #expect(transport.requests.isEmpty)
-        #expect(controller.aboutWindowController?.window == nil)
+        #expect(about.window != nil)
+        #expect(!about.desktopVersion.isEmpty)
+        #expect(about.desktopVersionField?.stringValue == about.desktopVersion)
+        #expect(about.daemonVersion == MenuPresentation.unavailable)
+        #expect(about.daemonVersionField?.stringValue == MenuPresentation.unavailable)
+        #expect(about.websiteButton != nil)
     }
 
     @Test func testViewLogsControlsCoverEveryInstanceState() async {
@@ -1010,7 +1038,12 @@ struct MenuBarControllerTests {
             let updatedView = try #require(updatedChartViews.first { $0.row.label == originalView.row.label })
             #expect(updatedView === originalView)
         }
-        #expect(updatedChartViews.contains { $0.row.label == "CPU" && $0.row.current == 90 && $0.toolTip == "CPU: 90%" })
+        #expect(updatedChartViews.contains {
+            $0.row.label == "CPU" &&
+                $0.row.current == 90 &&
+                $0.toolTip == $0.accessibilitySummary &&
+                $0.toolTip?.contains("CPU: 90%") == true
+        })
         #expect(updatedChartViews.contains { $0.row.label == "Memory" && $0.row.current == 90 })
         #expect(updatedChartViews.contains { $0.row.label == "GPU 0" && $0.row.current == 90 })
         #expect(updatedChartViews.contains { $0.row.label == "GPU 0 memory" && $0.row.current == 90 })
@@ -1251,6 +1284,201 @@ struct MenuBarControllerTests {
         #expect(allMenuItems(controller.menu).contains { $0.title == "Start registered" })
     }
 
+    @Test func testAccessibilityAnnouncementsAreSanitisedAndQuietForUnchangedPolls() async throws {
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 25))
+        client.pingResponse = PingResponse(status: "ok", version: "secret-version")
+        let controller = MenuBarController(
+            client: client,
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: ["SPINLOOP_CONFIG_DIR": "/tmp/config"],
+            announce: { announcements.append($0); return true }
+        )
+        await controller.refresh().value
+        let initialAnnouncement = announcements.joined(separator: " ")
+        #expect(initialAnnouncement.contains("Daemon connected."))
+        #expect(initialAnnouncement.contains("Daemon version updated."))
+        #expect(initialAnnouncement.contains("secret-version") == false)
+        #expect(initialAnnouncement.contains("1 engine running."))
+
+        let application = NSApplication.shared
+        let keyWindow = application.keyWindow
+        let responder = keyWindow?.firstResponder
+        let count = announcements.count
+        await controller.refresh().value
+        #expect(announcements.count == count)
+        #expect(application.keyWindow === keyWindow)
+        #expect(application.keyWindow?.firstResponder === responder)
+
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 75))
+        await controller.refresh().value
+        #expect(announcements.count > count)
+        #expect(announcements.last?.contains("Engine metrics updated.") == true)
+
+        client.pingError = DaemonClientError.httpStatus(500, "secret-policy")
+        await controller.refresh().value
+        #expect(announcements.last?.contains("Daemon status needs attention.") == true)
+        #expect(announcements.last?.contains("secret-policy") == false)
+    }
+
+    @Test func testFailedAnnouncementDeliveryRemainsQueued() async throws {
+        var deliveryEnabled = false
+        var announcements: [String] = []
+        let controller = MenuBarController(
+            client: FakeDaemonClient(),
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: ["SPINLOOP_CONFIG_DIR": "/tmp/config"],
+            announce: { message in
+                if deliveryEnabled { announcements.append(message) }
+                return deliveryEnabled
+            }
+        )
+        await controller.refresh().value
+        #expect(announcements.isEmpty)
+
+        deliveryEnabled = true
+        controller.deliverPendingAccessibilityAnnouncement()
+        #expect(announcements.count == 1)
+        controller.deliverPendingAccessibilityAnnouncement()
+        #expect(announcements.count == 1)
+    }
+
+    @Test func testRevertBeforeRetryNeverDeliversStaleSnapshot() async throws {
+        var deliveryEnabled = true
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 25))
+        let controller = MenuBarController(
+            client: client,
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: ["SPINLOOP_CONFIG_DIR": "/tmp/config"],
+            announce: { message in
+                if deliveryEnabled { announcements.append(message) }
+                return deliveryEnabled
+            }
+        )
+        await controller.refresh().value
+        #expect(announcements.count == 1)
+
+        deliveryEnabled = false
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 75))
+        await controller.refresh().value
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 25))
+        await controller.refresh().value
+        #expect(announcements.count == 1)
+
+        deliveryEnabled = true
+        controller.deliverPendingAccessibilityAnnouncement()
+        #expect(announcements.count == 1)
+
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 50))
+        await controller.refresh().value
+        #expect(announcements.count == 2)
+        #expect(announcements.last?.contains("Engine metrics updated.") == true)
+    }
+
+    @Test func testOpenMenuDefersAnnouncementUntilClose() async throws {
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 25))
+        let (controller, _, _) = makeController(
+            client: client,
+            announce: { announcements.append($0); return true }
+        )
+        await controller.refresh().value
+        #expect(announcements.count == 1)
+
+        controller.menuWillOpen(controller.menu)
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 75))
+        await controller.refresh().value
+        #expect(announcements.count == 1)
+
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+        #expect(announcements.count == 2)
+        #expect(announcements.last?.contains("Engine metrics updated.") == true)
+    }
+
+    @Test func testUptimeOnlyChangeDoesNotAnnounceMetricsUpdate() async throws {
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running, uptimeSeconds: 1)]
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 25))
+        let (controller, _, _) = makeController(
+            client: client,
+            announce: { announcements.append($0); return true }
+        )
+        await controller.refresh().value
+        let count = announcements.count
+
+        client.instances = [EngineInstance(instanceId: "one", state: .running, uptimeSeconds: 2)]
+        await controller.refresh().value
+        #expect(announcements.count == count)
+    }
+
+    @Test func testChildControllersShareOneSanitisedAnnouncementRecorder() async throws {
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.pingResponse = PingResponse(status: "ok", version: "secret-version")
+        let controller = MenuBarController(
+            client: client,
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: ["SPINLOOP_CONFIG_DIR": "/tmp/config"],
+            announce: { announcements.append($0); return true },
+            settingsWindowOpener: { _ in },
+            windowPresentation: testWindowPresentation()
+        )
+        let settings = try #require(controller.settingsWindowController)
+        let about = try #require(controller.aboutWindowController)
+        let logs = try #require(controller.logWindowController)
+        defer {
+            settings.window?.close()
+            about.window?.close()
+            logs.window?.close()
+        }
+
+        settings.show(destination: .daemonConnection)
+        await about.show().value
+        await logs.show(instanceId: "engine-secret").value
+
+        let joined = announcements.joined(separator: " ")
+        #expect(joined.contains("Daemon Connection settings"))
+        #expect(joined.contains("Loading daemon version."))
+        #expect(joined.contains("Daemon version updated."))
+        #expect(joined.contains("Loading logs."))
+        #expect(joined.contains("Logs loaded."))
+        #expect(joined.contains("secret-version") == false)
+        #expect(joined.contains("engine-secret") == false)
+    }
+
+    @Test func testStatusItemHasAccessibleApplicationNameAndRole() async throws {
+        let controller = MenuBarController(
+            client: FakeDaemonClient(),
+            defaults: UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!,
+            environment: ["SPINLOOP_CONFIG_DIR": "/tmp/config"],
+            announce: { _ in true }
+        )
+        await controller.start().value
+        defer {
+            controller.stopPolling()
+            if let item = controller.statusItem {
+                NSStatusBar.system.removeStatusItem(item)
+            }
+        }
+
+        let item = try #require(controller.statusItem)
+        let button = try #require(item.button)
+        #expect(button.accessibilityLabel() == "Spinloop Desktop")
+        #expect(button.accessibilityHelp() == "Open Spinloop Desktop menu")
+        #expect(button.accessibilityRole() == .menuButton)
+        #expect(button.toolTip == "Spinloop Desktop")
+        #expect(item.menu === controller.menu)
+    }
+
     @Test func testEngineSubmenuContainsInlineChartViews() async throws {
         let client = FakeDaemonClient()
         client.instances = [EngineInstance(instanceId: "one", state: .running)]
@@ -1267,6 +1495,14 @@ struct MenuBarControllerTests {
         #expect(chartViews.map { $0.row.label } == ["CPU", "Speed"])
         #expect(chartViews.contains { $0.row.label == "CPU" && $0.row.samples.count == 2 })
         #expect(chartViews.contains { $0.row.label == "Speed" })
+        let chartItems = enginesItem.submenu?.items.filter { $0.view is MetricChartView } ?? []
+        #expect(chartItems.allSatisfy { !$0.isEnabled })
+        for item in chartItems {
+            let view = try #require(item.view as? MetricChartView)
+            #expect(item.accessibilityLabel() == view.accessibilitySummary)
+            #expect(item.toolTip == view.accessibilitySummary)
+            #expect(view.isAccessibilityElement())
+        }
     }
 
     @Test func testAliasStartUsesOnlyAliasNameAndSurfacesSanitisedFailure() async throws {
@@ -1309,7 +1545,7 @@ struct MenuBarControllerTests {
             transport: transport
         )
         let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
-        let controller = MenuBarController(client: client, defaults: defaults, environment: [:])
+        let controller = MenuBarController(client: client, defaults: defaults, environment: [:], announce: { _ in true })
 
         await controller.refresh().value
         await controller.startAlias(Alias(name: "registered", reference: "/tmp/Spinloop")).value
@@ -1320,12 +1556,80 @@ struct MenuBarControllerTests {
         #expect(controller.errorMessage?.contains("remote-secret") != true)
     }
 
+    @Test func testVersionOnlyRefreshRetainsMenuAndAnnouncesVersion() async throws {
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.pingResponse = PingResponse(status: "ok", version: "1.0.0")
+        let (controller, _, _) = makeController(
+            client: client,
+            announce: { announcements.append($0); return true }
+        )
+        await controller.refresh().value
+        let originalItems = controller.menu.items
+        let originalEnginesItem = try #require(controller.menu.items.first { $0.title.hasPrefix("Engines (") })
+
+        client.pingResponse = PingResponse(status: "ok", version: "2.0.0")
+        await controller.refresh().value
+
+        #expect(controller.menu.items.count == originalItems.count)
+        for (current, original) in zip(controller.menu.items, originalItems) {
+            #expect(current === original)
+        }
+        #expect(controller.menu.items.first { $0.title.hasPrefix("Engines (") } === originalEnginesItem)
+        #expect(announcements.last?.contains("Daemon version updated.") == true)
+    }
+
+    @Test func testAliasReferenceOnlyChangeDoesNotRebuildOrAnnounce() async throws {
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.aliases = [Alias(name: "one", reference: "/tmp/one")]
+        let (controller, _, _) = makeController(
+            client: client,
+            announce: { announcements.append($0); return true }
+        )
+        await controller.refresh().value
+        let originalAliasesItem = try #require(controller.menu.items.first { $0.title == "Aliases" })
+        let originalAliasesMenu = try #require(originalAliasesItem.submenu)
+        let announcementCount = announcements.count
+
+        client.aliases = [Alias(name: "one", reference: "/tmp/two")]
+        await controller.refresh().value
+
+        #expect(controller.menu.items.first { $0.title == "Aliases" } === originalAliasesItem)
+        #expect(originalAliasesItem.submenu === originalAliasesMenu)
+        #expect(announcements.count == announcementCount)
+    }
+
+    @Test func testDisconnectDoesNotAnnounceEngineMetricsAsCurrent() async throws {
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        client.metricsResponse = EngineMetrics(cpu: CpuStat(utilization: 25))
+        let (controller, _, _) = makeController(
+            client: client,
+            announce: { announcements.append($0); return true }
+        )
+        await controller.refresh().value
+        client.metricsError = DaemonClientError.httpStatus(500, "metrics unavailable")
+        await controller.refresh().value
+        client.pingError = DaemonClientError.transportFailure
+        await controller.refresh().value
+
+        let last = try #require(announcements.last)
+        #expect(last.contains("Daemon disconnected."))
+        #expect(!last.contains("0 engines running"))
+        #expect(!last.contains("Engine metrics are current"))
+        #expect(!last.contains("Engine metrics updated"))
+    }
+
     @Test func testProcessTokenAndClientAreSharedByAliasStartListMetricsAndStop() async throws {
         let transport = ControllerTransport()
         let defaults = UserDefaults(suiteName: "SpinloopDesktopTests-\(UUID().uuidString)")!
         let controller = MenuBarController(
             defaults: defaults,
             environment: ["SPINLOOP_API_TOKEN": "controller-process-secret"],
+            announce: { _ in true },
             daemonTransport: transport
         )
         let alias = Alias(name: "registered", reference: "/tmp/private/Spinloop?token=source-secret")

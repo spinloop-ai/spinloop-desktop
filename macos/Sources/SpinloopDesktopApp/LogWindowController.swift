@@ -12,6 +12,8 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
     public private(set) var missingLog = false
     public private(set) var errorMessage: String?
     public private(set) var isFollowing = false
+    public private(set) var textView: NSTextView?
+    public private(set) var scrollView: NSScrollView?
     public private(set) var refreshButton: NSButton?
     public private(set) var followButton: NSButton?
 
@@ -20,26 +22,126 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
     private let windowPresentation: WindowPresentation
     private let followingIntervalNanoseconds: UInt64
     private let scrollObserver: (() -> Void)?
-    private var textView: NSTextView?
+    private let announce: (String) -> Void
     private var loadTask: Task<Void, Never>?
     private var followTask: Task<Void, Never>?
     private var nextOffset: Int64?
     private var hasAppendBaseline = false
     private var generation = 0
 
-    public init(
+    private init(
         client: any DaemonClient,
-        openWindow: ((NSWindow) -> Void)? = nil,
-        windowPresentation: WindowPresentation? = nil,
-        followingIntervalNanoseconds: UInt64 = 1_000_000_000,
-        scrollToEnd: (() -> Void)? = nil
+        openWindow: ((NSWindow) -> Void)?,
+        windowPresentation: WindowPresentation?,
+        followingIntervalNanoseconds: UInt64,
+        scrollToEnd: (() -> Void)?,
+        announcement: ((String) -> Void)?
     ) {
         self.client = client
         self.openWindow = openWindow
         self.windowPresentation = windowPresentation ?? WindowPresentation()
         self.followingIntervalNanoseconds = followingIntervalNanoseconds
         self.scrollObserver = scrollToEnd
+        self.announce = announcement ?? WindowLayout.announce
         super.init()
+    }
+
+    public convenience init(
+        client: any DaemonClient,
+        openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil
+    ) {
+        self.init(
+            client: client,
+            openWindow: openWindow,
+            windowPresentation: windowPresentation,
+            followingIntervalNanoseconds: 1_000_000_000,
+            scrollToEnd: nil,
+            announcement: nil
+        )
+    }
+
+    public convenience init(
+        client: any DaemonClient,
+        openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil,
+        followingIntervalNanoseconds: UInt64,
+        scrollToEnd: (() -> Void)?
+    ) {
+        self.init(
+            client: client,
+            openWindow: openWindow,
+            windowPresentation: windowPresentation,
+            followingIntervalNanoseconds: followingIntervalNanoseconds,
+            scrollToEnd: scrollToEnd,
+            announcement: nil
+        )
+    }
+
+    public convenience init(
+        client: any DaemonClient,
+        openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil,
+        followingIntervalNanoseconds: UInt64,
+        scrollToEnd: (() -> Void)?,
+        announce: ((String) -> Void)?
+    ) {
+        self.init(
+            client: client,
+            openWindow: openWindow,
+            windowPresentation: windowPresentation,
+            followingIntervalNanoseconds: followingIntervalNanoseconds,
+            scrollToEnd: scrollToEnd,
+            announcement: announce
+        )
+    }
+
+    public convenience init(
+        client: any DaemonClient,
+        openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil,
+        followingIntervalNanoseconds: UInt64
+    ) {
+        self.init(
+            client: client,
+            openWindow: openWindow,
+            windowPresentation: windowPresentation,
+            followingIntervalNanoseconds: followingIntervalNanoseconds,
+            scrollToEnd: nil,
+            announcement: nil
+        )
+    }
+
+    public convenience init(
+        client: any DaemonClient,
+        openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil,
+        scrollToEnd: (() -> Void)?
+    ) {
+        self.init(
+            client: client,
+            openWindow: openWindow,
+            windowPresentation: windowPresentation,
+            followingIntervalNanoseconds: 1_000_000_000,
+            scrollToEnd: scrollToEnd,
+            announcement: nil
+        )
+    }
+
+    public convenience init(
+        client: any DaemonClient,
+        openWindow: ((NSWindow) -> Void)? = nil,
+        windowPresentation: WindowPresentation? = nil,
+        announce: ((String) -> Void)?
+    ) {
+        self.init(
+            client: client,
+            openWindow: openWindow,
+            windowPresentation: windowPresentation,
+            followingIntervalNanoseconds: 1_000_000_000,
+            scrollToEnd: nil,
+            announcement: announce
+        )
     }
 
     deinit {
@@ -49,6 +151,18 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
 
     public func updateClient(_ newClient: any DaemonClient) {
         client = newClient
+        stopFollowing()
+        loadTask?.cancel()
+        loadTask = nil
+        nextOffset = nil
+        hasAppendBaseline = false
+        if window != nil {
+            missingLog = false
+            errorMessage = nil
+            logText = "Connection changed. Refresh to reload logs."
+            updateText()
+            announce(logText)
+        }
     }
 
     /// Selects an instance and opens its current bounded log tail. The returned
@@ -98,52 +212,9 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
     }
 
     private func ensureWindow() {
+        let isVisible = window?.isVisible == true
         if window == nil {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 720, height: 480),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-
-            let scroll = NSScrollView(frame: NSRect(x: 20, y: 60, width: 680, height: 380))
-            scroll.hasVerticalScroller = true
-            scroll.autoresizingMask = [.width, .height]
-            let text = NSTextView(frame: scroll.contentView.bounds)
-            text.isEditable = false
-            text.isSelectable = true
-            text.isHorizontallyResizable = false
-            text.isVerticallyResizable = true
-            text.autoresizingMask = [.width]
-            text.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-            text.textContainer?.widthTracksTextView = true
-            scroll.documentView = text
-            window.contentView?.addSubview(scroll)
-
-            let refresh = NSButton(frame: NSRect(x: 20, y: 20, width: 100, height: 32))
-            refresh.title = "Refresh"
-            refresh.bezelStyle = .rounded
-            refresh.target = self
-            refresh.action = #selector(refreshItem(_:))
-            refresh.autoresizingMask = [.minYMargin]
-            window.contentView?.addSubview(refresh)
-
-            let follow = NSButton(
-                checkboxWithTitle: "Follow Logs",
-                target: self,
-                action: #selector(followItem(_:))
-            )
-            follow.frame = NSRect(x: 130, y: 20, width: 140, height: 32)
-            follow.bezelStyle = .regularSquare
-            follow.autoresizingMask = [.minYMargin]
-            window.contentView?.addSubview(follow)
-
-            self.window = window
-            self.textView = text
-            self.refreshButton = refresh
-            self.followButton = follow
+            createWindow()
         }
         window?.title = currentInstanceID.map { "Logs — \($0)" } ?? "Engine logs"
         updateControls()
@@ -154,7 +225,92 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
             } else {
                 windowPresentation.present(window)
             }
+            if !isVisible {
+                window.makeFirstResponder(textView)
+            }
         }
+    }
+
+    private func createWindow() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 480),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Engine logs"
+        window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 480, height: 320)
+        window.delegate = self
+        let contentView = window.contentView!
+
+        let scroll = NSScrollView(frame: .zero)
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        let text = NSTextView(frame: scroll.contentView.bounds)
+        text.isEditable = false
+        text.isSelectable = true
+        text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        text.isHorizontallyResizable = false
+        text.isVerticallyResizable = true
+        text.autoresizingMask = [.width]
+        text.textContainer?.widthTracksTextView = true
+        text.setAccessibilityRole(.textArea)
+        text.setAccessibilityLabel("Engine logs")
+        text.setAccessibilityHelp("Bounded log output for the selected engine instance")
+        scroll.documentView = text
+
+        let refresh = NSButton(frame: .zero)
+        refresh.title = "Refresh"
+        refresh.bezelStyle = .rounded
+        refresh.target = self
+        refresh.action = #selector(refreshItem(_:))
+        refresh.keyEquivalent = "r"
+        refresh.keyEquivalentModifierMask = .command
+        refresh.refusesFirstResponder = false
+        refresh.setAccessibilityLabel("Refresh logs")
+        refresh.setAccessibilityHelp("Fetch the latest bounded log tail (Command–R)")
+        refresh.translatesAutoresizingMaskIntoConstraints = false
+
+        let follow = NSButton(
+            checkboxWithTitle: "Follow Logs",
+            target: self,
+            action: #selector(followItem(_:))
+        )
+        follow.bezelStyle = .regularSquare
+        follow.refusesFirstResponder = false
+        follow.setAccessibilityLabel("Follow logs")
+        follow.setAccessibilityHelp("Continuously append new log output")
+        follow.translatesAutoresizingMaskIntoConstraints = false
+
+        contentView.addSubview(scroll)
+        contentView.addSubview(refresh)
+        contentView.addSubview(follow)
+        contentView.setAccessibilityChildrenInNavigationOrder([scroll, follow, refresh])
+        refresh.setContentHuggingPriority(.required, for: .horizontal)
+        follow.setContentHuggingPriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+            scroll.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+            scroll.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 20),
+            scroll.bottomAnchor.constraint(equalTo: refresh.topAnchor, constant: -12),
+            follow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+            follow.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20),
+            follow.trailingAnchor.constraint(lessThanOrEqualTo: refresh.leadingAnchor, constant: -12),
+            refresh.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+            refresh.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20),
+            refresh.centerYAnchor.constraint(equalTo: follow.centerYAnchor)
+        ])
+
+        self.window = window
+        self.textView = text
+        self.scrollView = scroll
+        self.refreshButton = refresh
+        self.followButton = follow
+        contentView.layoutSubtreeIfNeeded()
+        scroll.layoutSubtreeIfNeeded()
+        text.layoutSubtreeIfNeeded()
     }
 
     private func startLoading() -> Task<Void, Never> {
@@ -163,10 +319,15 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         loadTask?.cancel()
         nextOffset = nil
         hasAppendBaseline = false
-        guard let id = currentInstanceID else { return Task {} }
+        guard let id = currentInstanceID else {
+            announce(logText)
+            return Task {}
+        }
+        let client = self.client
+        announce("Loading logs.")
         let task = Task { @MainActor in
             do {
-                let response = try await self.client.logs(instanceId: id)
+                let response = try await client.logs(instanceId: id)
                 guard current == self.generation, !Task.isCancelled else { return }
                 self.applyFullResponse(response)
             } catch is CancellationError {
@@ -186,6 +347,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         generation += 1
         let current = generation
         guard let id = currentInstanceID else { return }
+        let client = self.client
         followTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let interval = self?.followingIntervalNanoseconds else { break }
@@ -194,7 +356,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
                 guard current == self.generation, self.isFollowing else { break }
                 do {
                     if let offset = self.nextOffset {
-                        let response = try await self.client.logs(instanceId: id, offset: offset)
+                        let response = try await client.logs(instanceId: id, offset: offset)
                         guard current == self.generation, !Task.isCancelled else { break }
                         self.applyIncrementalResponse(response)
                         if self.missingLog {
@@ -202,7 +364,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
                             break
                         }
                     } else {
-                        let response = try await self.client.logs(instanceId: id)
+                        let response = try await client.logs(instanceId: id)
                         guard current == self.generation, !Task.isCancelled else { break }
                         self.applyFullResponse(response, shouldScroll: true)
                         if self.missingLog {
@@ -237,6 +399,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
             hasAppendBaseline = true
         }
         updateText(shouldScroll: shouldScroll && !missingLog && !response.content.isEmpty)
+        announce(missingLog ? "No log exists for this instance." : "Logs loaded.")
     }
 
     private func applyIncrementalResponse(_ response: LogsResponse) {
@@ -247,6 +410,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
             nextOffset = nil
             hasAppendBaseline = false
             updateText()
+            announce("No log exists for this instance.")
             return
         }
 
@@ -256,8 +420,10 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         if replacesContent {
             logText = response.content
             updateText(shouldScroll: true)
+            announce("Logs updated.")
         } else if !response.content.isEmpty {
             appendText(response.content)
+            announce("Logs updated.")
         }
     }
 
@@ -280,6 +446,7 @@ public final class LogWindowController: NSObject, NSWindowDelegate {
         errorMessage = message
         logText = message
         updateText()
+        announce(message)
     }
 
     public func windowDidResize(_ notification: Notification) {

@@ -22,12 +22,13 @@ struct AppBundleTests {
         #expect(plist["LSUIElement"] as? Bool == true)
         #expect(plist["CFBundlePackageType"] as? String == "APPL")
         #expect(plist["CFBundleShortVersionString"] as? String == "dev")
+        #expect(plist["CFBundleIconFile"] as? String == "SpinloopAppIcon")
     }
 
     @Test func testIconIsTemplateAccessibleAndSized() {
         let image = SpinloopIcon.makeImage()
         #expect(image.isTemplate)
-        #expect(image.accessibilityDescription == "Spinloop")
+        #expect(image.accessibilityDescription == "Spinloop Desktop")
         #expect(image.accessibilityDescription == SpinloopIcon.accessibilityName)
         #expect(image.size.width == 22)
         #expect(image.size.height == 22)
@@ -48,6 +49,43 @@ struct AppBundleTests {
             #expect(image.isTemplate)
             assertIconGeometry(render(image), side: 88)
         }
+    }
+
+    @Test func testAppIconAssetsUseARoundedColourTile() throws {
+        for name in ["SpinloopAppIcon.svg", "SpinloopAppIcon.icns"] {
+            let url = resourcesURL.appendingPathComponent(name)
+            let image = try #require(NSImage(contentsOf: url), "Could not load \(name)")
+            let rep = render(image, side: 128)
+            #expect(alpha(at: NSPoint(x: 0.5, y: 0.5), in: rep, side: 128) < 8)
+            #expect(alpha(at: NSPoint(x: 11, y: 11), in: rep, side: 128) > 100)
+            #expect(alpha(at: NSPoint(x: 6.5, y: 6.5), in: rep, side: 128) > 100)
+            let arc = rgb(at: NSPoint(x: 11, y: 4.4), in: rep, side: 128)
+            #expect(Int(arc.green) > Int(arc.red) + 40)
+            #expect(Int(arc.blue) > Int(arc.red) + 40)
+        }
+
+        let svg = try String(
+            contentsOf: resourcesURL.appendingPathComponent("SpinloopAppIcon.svg"),
+            encoding: .utf8
+        )
+        #expect(svg.contains("id=\"tile-clip\""))
+        #expect(svg.contains("#35D0BA"))
+    }
+
+    @Test func testAboutIconVariantIsAccessibleAndHasTileGeometry() {
+        let image = SpinloopAppIcon.makeAboutImage(side: 64)
+        #expect(image.size.width == 64)
+        #expect(image.size.height == 64)
+        #expect(image.accessibilityDescription == SpinloopAppIcon.accessibilityName)
+        #expect(!image.representations.isEmpty)
+
+        let rep = render(image, side: 128)
+        #expect(alpha(at: NSPoint(x: 0.5, y: 0.5), in: rep, side: 128) < 8)
+        #expect(alpha(at: NSPoint(x: 11, y: 11), in: rep, side: 128) > 100)
+        #expect(alpha(at: NSPoint(x: 6.5, y: 6.5), in: rep, side: 128) > 100)
+        let arc = rgb(at: NSPoint(x: 11, y: 4.4), in: rep, side: 128)
+        #expect(Int(arc.green) > Int(arc.red) + 40)
+        #expect(Int(arc.blue) > Int(arc.red) + 40)
     }
 
     @Test func testBundledSVGAndICNSHaveTheSameGeometry() throws {
@@ -122,5 +160,17 @@ struct AppBundleTests {
         let offset = y * rep.bytesPerRow + x * rep.samplesPerPixel
         let alphaOffset = rep.bitmapFormat.contains(.alphaFirst) ? 0 : rep.samplesPerPixel - 1
         return rep.bitmapData![offset + alphaOffset]
+    }
+
+    private func rgb(at point: NSPoint, in rep: NSBitmapImageRep, side: Int) -> (red: UInt8, green: UInt8, blue: UInt8) {
+        let x = min(max(Int(point.x / 22 * CGFloat(side)), 0), side - 1)
+        let y = min(max(Int(point.y / 22 * CGFloat(side)), 0), side - 1)
+        let offset = y * rep.bytesPerRow + x * rep.samplesPerPixel
+        let redOffset = rep.bitmapFormat.contains(.alphaFirst) ? 1 : 0
+        return (
+            rep.bitmapData![offset + redOffset],
+            rep.bitmapData![offset + redOffset + 1],
+            rep.bitmapData![offset + redOffset + 2]
+        )
     }
 }

@@ -38,9 +38,32 @@ private struct LifecycleMenuSnapshot: Equatable {
     let stopEnabled: Bool
 }
 
+private struct EngineMetricSignature: Equatable {
+    let charts: [MetricChartRow]
+    let metricLines: [String]
+}
+
+private struct EngineAnnouncementSignature: Equatable {
+    let heading: String
+    let identity: String
+    let charts: [MetricChartRow]
+    let metricLines: [String]
+    let actionID: String?
+}
+
+private struct AliasMenuSignature: Equatable {
+    let name: String
+    let status: String
+}
+
+private func aliasMenuSignatures(_ aliases: [Alias]) -> [AliasMenuSignature] {
+    aliases.map { AliasMenuSignature(name: $0.name, status: $0.status) }
+}
+
 private struct MenuSnapshot: Equatable {
     let lifecycle: LifecycleMenuSnapshot
     let lifecycleMessage: String?
+    let daemonVersion: String?
     let stale: Bool
     let errorMessage: String?
     let lastStartedInstanceID: String?
@@ -48,6 +71,18 @@ private struct MenuSnapshot: Equatable {
     let runningCount: Int
     let engines: [EngineMenuSnapshot]
     let aliases: [Alias]
+
+    func hasSamePresentation(as other: MenuSnapshot) -> Bool {
+        lifecycle == other.lifecycle &&
+            lifecycleMessage == other.lifecycleMessage &&
+            stale == other.stale &&
+            errorMessage == other.errorMessage &&
+            lastStartedInstanceID == other.lastStartedInstanceID &&
+            isDaemonConnected == other.isDaemonConnected &&
+            runningCount == other.runningCount &&
+            engines == other.engines &&
+            aliasMenuSignatures(aliases) == aliasMenuSignatures(other.aliases)
+    }
 }
 
 @MainActor
@@ -81,8 +116,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private let daemonTokenProvider: (any DaemonTokenProviding)?
     private let daemonTransport: (any HTTPTransport)?
     private let windowPresentation: WindowPresentation
+    private let announce: (String) -> Bool
 
-    private var statusItem: NSStatusItem?
+    public private(set) var statusItem: NSStatusItem?
     public private(set) var menu = NSMenu()
     private var refreshTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
@@ -90,9 +126,12 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private var refreshGeneration = 0
     private var initialConnectionAttempt = true
     private var renderedMenuSnapshot: MenuSnapshot?
+    private var lastAnnouncedMenuSnapshot: MenuSnapshot?
     private var pendingMenuSnapshot: MenuSnapshot?
-    private var openMenus: Set<ObjectIdentifier> = []
-    private var isMenuOpen: Bool { !openMenus.isEmpty }
+    let menuOpenState = MenuOpenState()
+    private var isMenuOpen: Bool {
+        menuOpenState.isOpen
+    }
 
     private var usesExplicitHTTPConnection: Bool {
         guard let connection else { return false }
@@ -100,11 +139,45 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         return false
     }
 
+    public convenience init(
+        client: DaemonClient? = nil,
+        starter: AliasStarter? = nil,
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        pollingIntervalNanoseconds: UInt64 = 5_000_000_000,
+        daemonTransport: (any HTTPTransport)? = nil,
+        logWindowController: LogWindowController? = nil,
+        connection: ResolvedDaemonConnection? = nil,
+        daemonProcessController: (any DaemonProcessControlling)? = nil,
+        settingsWindowController: SettingsWindowController? = nil,
+        settingsWindowOpener: ((NSWindow) -> Void)? = nil,
+        aboutWindowController: AboutWindowController? = nil,
+        windowPresentation: WindowPresentation? = nil
+    ) {
+        self.init(
+            client: client,
+            starter: starter,
+            defaults: defaults,
+            environment: environment,
+            announce: nil,
+            pollingIntervalNanoseconds: pollingIntervalNanoseconds,
+            daemonTransport: daemonTransport,
+            logWindowController: logWindowController,
+            connection: connection,
+            daemonProcessController: daemonProcessController,
+            settingsWindowController: settingsWindowController,
+            settingsWindowOpener: settingsWindowOpener,
+            aboutWindowController: aboutWindowController,
+            windowPresentation: windowPresentation
+        )
+    }
+
     public init(
         client: DaemonClient? = nil,
         starter: AliasStarter? = nil,
         defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment,
+        announce: ((String) -> Bool)?,
         pollingIntervalNanoseconds: UInt64 = 5_000_000_000,
         daemonTransport: (any HTTPTransport)? = nil,
         logWindowController: LogWindowController? = nil,
@@ -123,6 +196,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         self.aboutWindowController = aboutWindowController
         self.daemonTransport = daemonTransport
         self.windowPresentation = windowPresentation ?? WindowPresentation()
+        self.announce = announce ?? WindowLayout.deliverAnnouncement
         self.daemonProcessController = daemonProcessController ?? DaemonProcessController()
         let provider = ProcessDaemonTokenProvider(environment: environment)
         self.daemonTokenProvider = client == nil ? provider : nil
@@ -183,10 +257,19 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         self.connection = resolvedConnection
         self.connectionConfigurationError = configurationError
         super.init()
+        menuOpenState.onMenuClosed = { [weak self] in
+            DispatchQueue.main.async {
+                self?.requestMenuUpdate()
+            }
+        }
+        let childAnnounce: (String) -> Void = { [weak self] message in
+            _ = self?.announce(message)
+        }
         if self.logWindowController == nil {
             self.logWindowController = LogWindowController(
                 client: resolvedClient,
-                windowPresentation: self.windowPresentation
+                windowPresentation: self.windowPresentation,
+                announce: childAnnounce
             )
         }
         if self.settingsWindowController == nil {
@@ -203,16 +286,18 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                     _ = self.refresh()
                 },
                 openWindow: settingsWindowOpener,
-                windowPresentation: self.windowPresentation
+                windowPresentation: self.windowPresentation,
+                announce: childAnnounce
             )
         }
         if self.aboutWindowController == nil {
             self.aboutWindowController = AboutWindowController(
-                client: resolvedClient,
-                windowPresentation: self.windowPresentation
+                client: configurationError == nil ? resolvedClient : nil,
+                windowPresentation: self.windowPresentation,
+                announce: childAnnounce
             )
         } else {
-            self.aboutWindowController?.updateClient(resolvedClient)
+            self.aboutWindowController?.updateClient(configurationError == nil ? resolvedClient : nil)
         }
         menu.title = "Spinloop"
         menu.delegate = self
@@ -246,6 +331,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = SpinloopIcon.makeImage()
         item.button?.toolTip = SpinloopIcon.accessibilityName
+        item.button?.setAccessibilityLabel(SpinloopIcon.accessibilityName)
+        item.button?.setAccessibilityHelp("Open Spinloop Desktop menu")
+        item.button?.setAccessibilityRole(.menuButton)
         item.menu = menu
         statusItem = item
         requestMenuUpdate()
@@ -448,7 +536,6 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         if let configurationError = connectionConfigurationError {
             daemonErrorMessage = configurationError
             requestMenuUpdate()
-            return Task {}
         }
         return aboutWindowController?.show() ?? Task {}
     }
@@ -538,24 +625,28 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func requestMenuUpdate() {
         let snapshot = makeMenuSnapshot()
-        if snapshot == renderedMenuSnapshot {
-            pendingMenuSnapshot = nil
-            return
-        }
-        guard isMenuOpen else {
-            rebuildMenu(snapshot)
-            renderedMenuSnapshot = snapshot
-            pendingMenuSnapshot = nil
-            return
-        }
         if let rendered = renderedMenuSnapshot,
-           canUpdateLiveEnginePresentation(from: rendered, to: snapshot),
-           updateLiveEnginePresentation(to: snapshot) {
+           snapshot.hasSamePresentation(as: rendered) {
             renderedMenuSnapshot = snapshot
             pendingMenuSnapshot = nil
-        } else {
-            pendingMenuSnapshot = snapshot
+            deliverPendingAccessibilityAnnouncement()
+            return
         }
+        guard !isMenuOpen else {
+            if let rendered = renderedMenuSnapshot,
+               canUpdateLiveEnginePresentation(from: rendered, to: snapshot),
+               updateLiveEnginePresentation(to: snapshot) {
+                renderedMenuSnapshot = snapshot
+                pendingMenuSnapshot = nil
+            } else {
+                pendingMenuSnapshot = snapshot
+            }
+            return
+        }
+        rebuildMenu(snapshot)
+        renderedMenuSnapshot = snapshot
+        pendingMenuSnapshot = nil
+        deliverPendingAccessibilityAnnouncement()
     }
 
     private func canUpdateLiveEnginePresentation(from rendered: MenuSnapshot, to snapshot: MenuSnapshot) -> Bool {
@@ -565,7 +656,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
               rendered.errorMessage == snapshot.errorMessage,
               rendered.lastStartedInstanceID == snapshot.lastStartedInstanceID,
               rendered.isDaemonConnected == snapshot.isDaemonConnected,
-              rendered.aliases == snapshot.aliases,
+              aliasMenuSignatures(rendered.aliases) == aliasMenuSignatures(snapshot.aliases),
               rendered.engines.count == snapshot.engines.count else {
             return false
         }
@@ -610,6 +701,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 updates.append {
                     item.title = row.label
                     chartView.update(with: row)
+                    item.toolTip = chartView.accessibilitySummary
+                    item.setAccessibilityLabel(chartView.accessibilitySummary)
                 }
             case .metricLine(let index):
                 guard engine.metricLines.indices.contains(index) else { return false }
@@ -621,6 +714,87 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         enginesItem.title = "Engines (\(snapshot.runningCount) running)"
         updates.forEach { $0() }
         return true
+    }
+
+    func deliverPendingAccessibilityAnnouncement() {
+        guard !isMenuOpen else { return }
+        guard let snapshot = renderedMenuSnapshot else { return }
+        guard hasAnnounceableChange(from: lastAnnouncedMenuSnapshot, to: snapshot) else { return }
+        if announceMenuSnapshot(snapshot, previous: lastAnnouncedMenuSnapshot) {
+            lastAnnouncedMenuSnapshot = snapshot
+        }
+    }
+
+    private func announceMenuSnapshot(_ snapshot: MenuSnapshot, previous: MenuSnapshot?) -> Bool {
+        var components: [String] = []
+        if previous == nil || previous?.isDaemonConnected != snapshot.isDaemonConnected {
+            components.append(snapshot.isDaemonConnected ? "Daemon connected." : "Daemon disconnected.")
+        }
+        if previous?.daemonVersion != snapshot.daemonVersion {
+            components.append(snapshot.daemonVersion == nil ? "Daemon version unavailable." : "Daemon version updated.")
+        }
+        if snapshot.isDaemonConnected,
+           previous?.runningCount != snapshot.runningCount {
+            components.append(snapshot.runningCount == 1 ? "1 engine running." : "\(snapshot.runningCount) engines running.")
+        }
+        if let previous,
+           snapshot.isDaemonConnected,
+           previous.isDaemonConnected,
+           metricSignature(previous) != metricSignature(snapshot) {
+            components.append("Engine metrics updated.")
+        }
+        if snapshot.isDaemonConnected,
+           let previous,
+           previous.stale != snapshot.stale {
+            components.append(snapshot.stale ? "Some engine metrics are stale." : "Engine metrics are current.")
+        }
+        if previous?.errorMessage != snapshot.errorMessage {
+            if snapshot.errorMessage != nil {
+                components.append("Daemon status needs attention.")
+            } else if previous?.errorMessage != nil {
+                components.append("Daemon status recovered.")
+            }
+        }
+        if components.isEmpty {
+            components.append("Spinloop Desktop status updated.")
+        }
+        return announce(components.joined(separator: " "))
+    }
+
+    private func hasAnnounceableChange(from previous: MenuSnapshot?, to snapshot: MenuSnapshot) -> Bool {
+        guard let previous else { return true }
+        if previous.isDaemonConnected != snapshot.isDaemonConnected ||
+           previous.daemonVersion != snapshot.daemonVersion ||
+           previous.errorMessage != snapshot.errorMessage ||
+           previous.lifecycle != snapshot.lifecycle ||
+           previous.lifecycleMessage != snapshot.lifecycleMessage ||
+           previous.lastStartedInstanceID != snapshot.lastStartedInstanceID ||
+           aliasMenuSignatures(previous.aliases) != aliasMenuSignatures(snapshot.aliases) {
+            return true
+        }
+        guard snapshot.isDaemonConnected && previous.isDaemonConnected else { return false }
+        if previous.runningCount != snapshot.runningCount || previous.stale != snapshot.stale {
+            return true
+        }
+        return announcementSignature(previous) != announcementSignature(snapshot)
+    }
+
+    private func announcementSignature(_ snapshot: MenuSnapshot) -> [EngineAnnouncementSignature] {
+        snapshot.engines.map {
+            EngineAnnouncementSignature(
+                heading: $0.heading,
+                identity: $0.identity,
+                charts: $0.charts,
+                metricLines: $0.metricLines,
+                actionID: $0.actionID
+            )
+        }
+    }
+
+    private func metricSignature(_ snapshot: MenuSnapshot) -> [EngineMetricSignature] {
+        snapshot.engines.map {
+            EngineMetricSignature(charts: $0.charts, metricLines: $0.metricLines)
+        }
     }
 
     private func makeMenuSnapshot() -> MenuSnapshot {
@@ -684,6 +858,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         return MenuSnapshot(
             lifecycle: lifecycle,
             lifecycleMessage: lifecycleMessage,
+            daemonVersion: daemonVersion,
             stale: stale,
             errorMessage: errorMessage,
             lastStartedInstanceID: lastStartedInstanceID,
@@ -756,10 +931,14 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                             engineIndex: engineIndex,
                             kind: .chart(label: row.label)
                         )
-                        chartItem.view = MetricChartView(
+                        let chartView = MetricChartView(
                             frame: NSRect(x: 0, y: 0, width: 360, height: 54),
                             row: row
                         )
+                        chartItem.view = chartView
+                        chartItem.isEnabled = false
+                        chartItem.toolTip = chartView.accessibilitySummary
+                        chartItem.setAccessibilityLabel(chartView.accessibilitySummary)
                         enginesMenu.addItem(chartItem)
                     }
                     for (lineIndex, line) in MenuPresentation.metricsLines(instanceMetrics).enumerated() {
@@ -814,7 +993,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             aliasesItem.submenu = aliasesMenu
             menu.addItem(aliasesItem)
         }
-        let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: "")
+        let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
         let about = NSMenuItem(title: "About…", action: #selector(showAboutItem), keyEquivalent: "")
@@ -824,18 +1003,24 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         let quit = NSMenuItem(title: "Quit Spinloop Desktop", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
+        attachMenuDelegate(menu)
+    }
+
+    private func attachMenuDelegate(_ menu: NSMenu) {
+        menu.delegate = self
+        for item in menu.items {
+            if let submenu = item.submenu {
+                attachMenuDelegate(submenu)
+            }
+        }
     }
 
     public func menuWillOpen(_ menu: NSMenu) {
-        openMenus.insert(ObjectIdentifier(menu))
+        menuOpenState.open(menu)
     }
 
     public func menuDidClose(_ menu: NSMenu) {
-        openMenus.remove(ObjectIdentifier(menu))
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.openMenus.isEmpty else { return }
-            self.requestMenuUpdate()
-        }
+        menuOpenState.close(menu)
     }
 
     private func disabledItem(_ title: String) -> NSMenuItem {
@@ -899,15 +1084,23 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         reloadAliases()
     }
 
-    @objc private func showSettings() {
+    @objc func showSettings() {
         settingsWindowController?.show()
     }
 
-    @objc private func showAboutItem() {
+    @objc func showSpinloopSettings() {
+        settingsWindowController?.show(destination: .spinloop)
+    }
+
+    @objc func showDaemonConnectionSettings() {
+        settingsWindowController?.show(destination: .daemonConnection)
+    }
+
+    @objc func showAboutItem() {
         _ = showAbout()
     }
 
-    @objc private func quit() {
+    @objc func quit() {
         NSApp.terminate(nil)
     }
 }
@@ -921,12 +1114,26 @@ public enum AppSettings {
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
-    public let controller = MenuBarController()
+    public let controller: MenuBarController
     private var shutdownTask: Task<Void, Never>?
+
+    public init(controller: MenuBarController? = nil) {
+        self.controller = controller ?? MenuBarController()
+        super.init()
+    }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        installApplicationMenu()
         controller.start()
+    }
+
+    func installApplicationMenu() {
+        NSApp.mainMenu = ApplicationMenu.make(controller: controller)
+    }
+
+    public func applicationDidBecomeActive(_ notification: Notification) {
+        controller.deliverPendingAccessibilityAnnouncement()
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

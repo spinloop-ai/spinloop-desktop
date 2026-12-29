@@ -21,7 +21,8 @@ struct LogWindowControllerTests {
             client: client,
             openWindow: { _ in },
             followingIntervalNanoseconds: followingIntervalNanoseconds,
-            scrollToEnd: scrollToEnd
+            scrollToEnd: scrollToEnd,
+            announce: { _ in }
         )
     }
 
@@ -232,12 +233,10 @@ struct LogWindowControllerTests {
         let scrollView = try scrollView(for: controller)
         let textView = try textView(for: controller)
 
-        func resizeScrollView(to width: CGFloat) {
-            let oldSize = scrollView.frame.size
-            var frame = scrollView.frame
-            frame.size.width = width
-            scrollView.frame = frame
-            scrollView.resizeSubviews(withOldSize: oldSize)
+        func resizeWindow(to width: CGFloat) {
+            window.setContentSize(NSSize(width: width, height: window.frame.height))
+            window.contentView?.layoutSubtreeIfNeeded()
+            scrollView.layoutSubtreeIfNeeded()
             controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
         }
 
@@ -249,7 +248,7 @@ struct LogWindowControllerTests {
         }
 
         let initialHeight = usedHeight()
-        resizeScrollView(to: 440)
+        resizeWindow(to: 480)
         let narrowHeight = usedHeight()
         let expectedNarrowWidth = max(
             0,
@@ -261,7 +260,7 @@ struct LogWindowControllerTests {
         #expect(narrowHeight > initialHeight)
         #expect(textView.string == content)
 
-        resizeScrollView(to: 860)
+        resizeWindow(to: 900)
         let wideHeight = usedHeight()
         let expectedWideWidth = max(
             0,
@@ -477,6 +476,30 @@ struct LogWindowControllerTests {
         let offsets = client.logOffsetRequests.map { $0.offset }
         #expect(Array(offsets.prefix(2)) == [3, 11])
         #expect(scrollCount == 2)
+    }
+
+    @Test func testEmptyStaleReplacementAnnouncesLogsUpdated() async {
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(content: "old", nextOffset: 3, size: 3)
+        let controller = LogWindowController(
+            client: client,
+            openWindow: { _ in },
+            followingIntervalNanoseconds: 5_000_000,
+            scrollToEnd: nil,
+            announce: { announcements.append($0) }
+        )
+        defer { controller.window?.close() }
+        await controller.show(instanceId: "engine-1").value
+        client.logOffsetHandler = { _, offset in
+            LogsResponse(content: "", nextOffset: offset, size: offset, staleOffset: true)
+        }
+
+        controller.toggleFollowing()
+        await waitUntil { controller.logText.isEmpty && !client.logOffsetRequests.isEmpty }
+        controller.toggleFollowing()
+
+        #expect(announcements.last == "Logs updated.")
     }
 
     @Test func testFollowingEstablishesBaselineWhenCursorIsUnavailable() async {
@@ -765,5 +788,153 @@ struct LogWindowControllerTests {
 
         #expect(controller.currentInstanceID == "new")
         #expect(controller.logText == "new")
+    }
+
+    @Test func testClientReplacementIgnoresLateResponseAndReloadUsesNewClient() async throws {
+        let oldClient = FakeDaemonClient()
+        oldClient.logHandler = { _ in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return LogsResponse(content: "old-connection", nextOffset: 3, size: 3)
+        }
+        let newClient = FakeDaemonClient()
+        newClient.logResponse = LogsResponse(content: "new-connection", nextOffset: 3, size: 3)
+        let controller = LogWindowController(
+            client: oldClient,
+            openWindow: { _ in }
+        )
+        defer { controller.window?.close() }
+
+        let first = controller.show(instanceId: "engine-1")
+        controller.updateClient(newClient)
+        await first.value
+        #expect(controller.logText == "Connection changed. Refresh to reload logs.")
+        #expect(controller.errorMessage == nil)
+        #expect(oldClient.logRequests == ["engine-1"])
+
+        await controller.refresh().value
+        #expect(controller.logText == "new-connection")
+        #expect(newClient.logRequests == ["engine-1"])
+    }
+
+    @Test func testClientReplacementIgnoresLateError() async throws {
+        let oldClient = FakeDaemonClient()
+        let secret = "old-connection-secret"
+        oldClient.logHandler = { _ in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            throw LogFailure(message: secret)
+        }
+        let controller = LogWindowController(
+            client: oldClient,
+            openWindow: { _ in }
+        )
+        defer { controller.window?.close() }
+
+        let first = controller.show(instanceId: "engine-1")
+        controller.updateClient(FakeDaemonClient())
+        await first.value
+        #expect(controller.logText == "Connection changed. Refresh to reload logs.")
+        #expect(controller.errorMessage == nil)
+        #expect(controller.logText.contains(secret) == false)
+    }
+
+    @Test func testLogWindowLayoutAndAccessibility() async throws {
+        var announcements: [String] = []
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(content: "output", nextOffset: 6, size: 6)
+        let controller = LogWindowController(
+            client: client,
+            openWindow: { _ in },
+            announce: { announcements.append($0) }
+        )
+        defer { controller.window?.close() }
+        await controller.show(instanceId: "engine-secret").value
+        let window = try #require(controller.window)
+        let scroll = try #require(controller.scrollView)
+        let refresh = try #require(controller.refreshButton)
+        let follow = try #require(controller.followButton)
+        let text = try #require(controller.textView)
+
+        #expect(window.minSize == NSSize(width: 480, height: 320))
+        #expect(text.accessibilityRole() == .textArea)
+        #expect(text.accessibilityLabel() == "Engine logs")
+        #expect(refresh.accessibilityLabel() == "Refresh logs")
+        #expect(refresh.refusesFirstResponder == false)
+        #expect(follow.accessibilityLabel() == "Follow logs")
+        #expect(follow.refusesFirstResponder == false)
+        #expect(announcements == ["Loading logs.", "Logs loaded."])
+        #expect(announcements.joined(separator: " ").contains("engine-secret") == false)
+
+        for size in [NSSize(width: 480, height: 320), NSSize(width: 900, height: 600)] {
+            window.setFrame(NSRect(x: 0, y: 0, width: size.width, height: size.height), display: true)
+            window.layoutIfNeeded()
+            let content = try #require(window.contentView)
+            #expect(abs(scroll.frame.minX - 20) < 1)
+            #expect(abs(scroll.frame.maxX - (content.frame.width - 20)) < 1)
+            #expect(abs(follow.frame.minX - 20) < 1)
+            #expect(abs(refresh.frame.maxX - (content.frame.width - 20)) < 1)
+            #expect(follow.frame.maxX <= refresh.frame.minX - 11)
+            #expect(refresh.frame.width < 200)
+            #expect(follow.frame.width < 200)
+            #expect(abs((scroll.frame.minY - refresh.frame.maxY) - 12) < 1, "scroll: \(scroll.frame), refresh: \(refresh.frame)")
+            #expect(scroll.frame.height > 0)
+        }
+
+        client.logResponse = LogsResponse(content: "", nextOffset: 0, size: 0, missing: true)
+        await controller.refresh().value
+        #expect(announcements.last == "No log exists for this instance.")
+        let secret = "secret-log-diagnostic"
+        client.logError = LogFailure(message: secret)
+        await controller.refresh().value
+        #expect(announcements.last == DaemonClientError.transportFailure.localizedDescription)
+        #expect(announcements.last?.contains(secret) == false)
+    }
+
+    @Test func testLogFocusNavigationAndRefreshKeyboardActivation() async throws {
+        let client = FakeDaemonClient()
+        client.logResponse = LogsResponse(content: "first", nextOffset: 5, size: 5)
+        let controller = LogWindowController(
+            client: client,
+            openWindow: { _ in },
+            announce: { _ in }
+        )
+        defer { controller.window?.close() }
+        await controller.show(instanceId: "engine-1").value
+        let window = try #require(controller.window)
+        let text = try #require(controller.textView)
+        let refresh = try #require(controller.refreshButton)
+        let follow = try #require(controller.followButton)
+        let scroll = try #require(controller.scrollView)
+        #expect(window.firstResponder === text)
+        #expect(window.makeFirstResponder(refresh))
+        #expect(window.firstResponder === refresh)
+        #expect(refresh.keyEquivalent == "r")
+        #expect(refresh.keyEquivalentModifierMask == .command)
+
+        client.logResponse = LogsResponse(content: "second", nextOffset: 6, size: 6)
+        let event = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .command,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "r",
+            charactersIgnoringModifiers: "r",
+            isARepeat: false,
+            keyCode: 15
+        )!
+        #expect(window.performKeyEquivalent(with: event))
+        for _ in 0..<20 {
+            if client.logRequests.count == 2 { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(client.logRequests.count == 2)
+        #expect(controller.logText == "second")
+
+        let order = try #require(window.contentView?.accessibilityChildrenInNavigationOrder())
+        #expect(order.count == 3)
+        #expect(order[0] as? NSScrollView === scroll)
+        #expect(order[1] as? NSButton === follow)
+        #expect(order[2] as? NSButton === refresh)
     }
 }
