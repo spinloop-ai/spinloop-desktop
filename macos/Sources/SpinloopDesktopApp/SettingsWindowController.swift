@@ -24,6 +24,7 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
     public private(set) var configurationDirectoryField: NSTextField?
     public private(set) var socketPathField: NSTextField?
     public private(set) var daemonURLField: NSTextField?
+    public private(set) var terminalProgramField: NSTextField?
     public private(set) var cancelButton: NSButton?
     public private(set) var saveButton: NSButton?
     public private(set) var toolbar: NSToolbar?
@@ -127,7 +128,7 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
 
     public func windowWillClose(_ notification: Notification) {
         guard let responder = window?.firstResponder else { return }
-        for field in [cliPathField, configurationDirectoryField, socketPathField, daemonURLField] {
+        for field in [cliPathField, configurationDirectoryField, socketPathField, daemonURLField, terminalProgramField] {
             if responder === field || field?.currentEditor() === responder {
                 lastFocusedField = field
                 break
@@ -147,7 +148,7 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
     }
 
     private func fieldDestination(_ field: NSTextField?) -> SettingsDestination? {
-        if field === cliPathField || field === configurationDirectoryField {
+        if field === cliPathField || field === configurationDirectoryField || field === terminalProgramField {
             return .spinloop
         }
         if field === socketPathField || field === daemonURLField {
@@ -159,7 +160,7 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
     private func responderBelongs(to destination: SettingsDestination) -> Bool {
         guard let responder = window?.firstResponder else { return false }
         let fields: [NSTextField?] = destination == .spinloop
-            ? [cliPathField, configurationDirectoryField]
+            ? [cliPathField, configurationDirectoryField, terminalProgramField]
             : [socketPathField, daemonURLField]
         return fields.contains { field in
             guard let field else { return false }
@@ -167,10 +168,18 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
         }
     }
 
-    /// Validates and saves only the four non-credential settings. A false
-    /// result leaves the window open with a sanitised inline error.
+    /// Validates and saves only the four non-credential connection settings
+    /// plus the terminal-program override. A false result leaves the window
+    /// open with a sanitised inline error.
     @discardableResult
     public func save() -> Bool {
+        // Validate the terminal override before storing or applying
+        // anything, so an invalid value changes nothing.
+        if case .invalid(let message) = TerminalProgram.parseOverride(terminalProgramField?.stringValue) {
+            errorMessage = message
+            errorField?.stringValue = message
+            return false
+        }
         let settings = DaemonConnectionSettings(
             cliPath: Self.normalized(cliPathField?.stringValue),
             configurationDirectory: Self.normalized(configurationDirectoryField?.stringValue),
@@ -195,6 +204,7 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
             store(settings.socketPath, forKey: AppSettings.socketPathKey)
             store(settings.daemonURL, forKey: AppSettings.daemonURLKey, explicitEmpty: daemonURLEdited)
             daemonURLEdited = false
+            storeTerminalProgram(terminalProgramField?.stringValue)
             errorMessage = nil
             errorField?.stringValue = ""
             window?.close()
@@ -344,7 +354,8 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
         let configurationDirectoryField = NSTextField(frame: .zero)
         let socketPathField = NSTextField(frame: .zero)
         let daemonURLField = NSTextField(frame: .zero)
-        for field in [cliPathField, configurationDirectoryField, socketPathField, daemonURLField] {
+        let terminalProgramField = NSTextField(frame: .zero)
+        for field in [cliPathField, configurationDirectoryField, socketPathField, daemonURLField, terminalProgramField] {
             field.isBezeled = true
             field.drawsBackground = true
             field.font = .systemFont(ofSize: 13)
@@ -360,6 +371,11 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
             control: configurationDirectoryField,
             labelWidth: 180
         )
+        let terminalRow = WindowLayout.row(
+            labelText: "Terminal program",
+            control: terminalProgramField,
+            labelWidth: 180
+        )
         let socketRow = WindowLayout.row(
             labelText: "Unix socket path",
             control: socketPathField,
@@ -372,7 +388,7 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
         )
         let spinloopPane = makePane(
             sectionTitle: "Spinloop",
-            rows: [cliRow, configurationRow]
+            rows: [cliRow, configurationRow, terminalRow]
         )
         let daemonPane = makePane(
             sectionTitle: "Daemon Connection",
@@ -439,6 +455,7 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
         self.configurationDirectoryField = configurationDirectoryField
         self.socketPathField = socketPathField
         self.daemonURLField = daemonURLField
+        self.terminalProgramField = terminalProgramField
         daemonURLField.delegate = self
         self.cancelButton = cancel
         self.saveButton = save
@@ -509,6 +526,24 @@ public final class SettingsWindowController: NSObject, NSToolbarDelegate, NSWind
             daemonPlaceholder = "UDS (default)"
         }
         setField(daemonURLField, value: storedDaemonURL, placeholder: daemonPlaceholder)
+
+        let storedTerminal = defaults.string(forKey: AppSettings.terminalProgramKey)
+        setField(
+            terminalProgramField,
+            value: storedTerminal,
+            placeholder: Self.isBlank(storedTerminal) ? "Auto-detect (Terminal / iTerm2)" : ""
+        )
+    }
+
+    /// A blank terminal field removes the override and restores
+    /// auto-detection, unlike the connection fields where an explicit empty
+    /// value carries meaning.
+    private func storeTerminalProgram(_ value: String?) {
+        if let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            defaults.set(trimmed, forKey: AppSettings.terminalProgramKey)
+        } else {
+            defaults.removeObject(forKey: AppSettings.terminalProgramKey)
+        }
     }
 
     public func controlTextDidChange(_ notification: Notification) {

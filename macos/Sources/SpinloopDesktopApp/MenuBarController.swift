@@ -9,10 +9,12 @@ private struct EngineMenuSnapshot: Equatable {
     let charts: [MetricChartRow]
     let metricLines: [String]
     let actionID: String?
+    let harnessLaunchable: Bool
 
     func hasSameStructure(as other: EngineMenuSnapshot) -> Bool {
         instanceID == other.instanceID &&
             actionID == other.actionID &&
+            harnessLaunchable == other.harnessLaunchable &&
             charts.map(\.label) == other.charts.map(\.label) &&
             metricLines.count == other.metricLines.count
     }
@@ -28,6 +30,15 @@ private struct EngineMenuItemMetadata {
     }
 
     let engineIndex: Int
+    let kind: Kind
+}
+
+private struct MachineMenuItemMetadata {
+    enum Kind {
+        case heading
+        case chart(label: String)
+    }
+
     let kind: Kind
 }
 
@@ -69,6 +80,7 @@ private struct MenuSnapshot: Equatable {
     let lastStartedInstanceID: String?
     let isDaemonConnected: Bool
     let runningCount: Int
+    let machineCharts: [MetricChartRow]
     let engines: [EngineMenuSnapshot]
     let aliases: [Alias]
 
@@ -80,6 +92,7 @@ private struct MenuSnapshot: Equatable {
             lastStartedInstanceID == other.lastStartedInstanceID &&
             isDaemonConnected == other.isDaemonConnected &&
             runningCount == other.runningCount &&
+            machineCharts == other.machineCharts &&
             engines == other.engines &&
             aliasMenuSignatures(aliases) == aliasMenuSignatures(other.aliases)
     }
@@ -106,15 +119,17 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     public private(set) var stale = false
     public private(set) var lastStartedInstanceID: String?
     public var errorMessage: String? {
-        let message = [aliasErrorMessage, daemonErrorMessage, lifecycleErrorMessage].compactMap { $0 }.joined(separator: "\n")
+        let message = [aliasErrorMessage, daemonErrorMessage, lifecycleErrorMessage, harnessErrorMessage].compactMap { $0 }.joined(separator: "\n")
         return message.isEmpty ? nil : message
     }
     private var aliasErrorMessage: String?
     private var daemonErrorMessage: String?
     private var lifecycleErrorMessage: String?
+    private var harnessErrorMessage: String?
     private var connectionConfigurationError: String?
     private let daemonTokenProvider: (any DaemonTokenProviding)?
     private let daemonTransport: (any HTTPTransport)?
+    private let harnessTerminalRunner: any HarnessTerminalRunning
     private let windowPresentation: WindowPresentation
     private let announce: (String) -> Bool
 
@@ -186,7 +201,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         settingsWindowController: SettingsWindowController? = nil,
         settingsWindowOpener: ((NSWindow) -> Void)? = nil,
         aboutWindowController: AboutWindowController? = nil,
-        windowPresentation: WindowPresentation? = nil
+        windowPresentation: WindowPresentation? = nil,
+        harnessTerminalRunner: (any HarnessTerminalRunning)? = nil
     ) {
         self.defaults = defaults
         self.environment = environment
@@ -195,6 +211,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         self.settingsWindowController = settingsWindowController
         self.aboutWindowController = aboutWindowController
         self.daemonTransport = daemonTransport
+        self.harnessTerminalRunner = harnessTerminalRunner ?? OSAScriptHarnessTerminalRunner()
         self.windowPresentation = windowPresentation ?? WindowPresentation()
         self.announce = announce ?? WindowLayout.deliverAnnouncement
         self.daemonProcessController = daemonProcessController ?? DaemonProcessController()
@@ -531,6 +548,39 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         return logWindowController?.show(instanceId: instanceId) ?? Task {}
     }
 
+    /// Opens a terminal running `harness add` for the engine's reported
+    /// endpoint, followed by `harness open`. Revalidates at click time: a
+    /// stale menu entry for an engine that has since stopped launches
+    /// nothing. This is a local terminal action and makes no daemon request.
+    public func launchHarness(instanceId: String) {
+        guard let instance = instances.first(where: { $0.instanceId == instanceId }),
+              let launch = HarnessLaunch.make(
+                  instance: instance,
+                  metrics: instance.instanceId.flatMap { metrics[$0] }
+              ) else {
+            harnessErrorMessage = HarnessLaunchError.noLaunchableEngine.localizedDescription
+            requestMenuUpdate()
+            return
+        }
+        let executable = (try? CLIDiscovery.resolve(
+            configured: connection?.cliPath,
+            environment: environment
+        )) ?? "spinloop"
+        let program = TerminalProgram.resolve(
+            override: defaults.string(forKey: AppSettings.terminalProgramKey),
+            environment: environment
+        )
+        do {
+            try harnessTerminalRunner.run(
+                script: HarnessLauncher.script(program: program, command: launch.command(executable: executable))
+            )
+            harnessErrorMessage = nil
+        } catch {
+            harnessErrorMessage = HarnessLaunchError.terminalLaunchFailed.localizedDescription
+        }
+        requestMenuUpdate()
+    }
+
     @discardableResult
     public func showAbout() -> Task<Void, Never> {
         if let configurationError = connectionConfigurationError {
@@ -657,6 +707,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
               rendered.lastStartedInstanceID == snapshot.lastStartedInstanceID,
               rendered.isDaemonConnected == snapshot.isDaemonConnected,
               aliasMenuSignatures(rendered.aliases) == aliasMenuSignatures(snapshot.aliases),
+              rendered.machineCharts.map(\.label) == snapshot.machineCharts.map(\.label),
               rendered.engines.count == snapshot.engines.count else {
             return false
         }
@@ -671,16 +722,33 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
               let enginesMenu = enginesItem.submenu else {
             return false
         }
+        let machineItems = enginesMenu.items.compactMap { item -> (item: NSMenuItem, metadata: MachineMenuItemMetadata)? in
+            guard let metadata = item.representedObject as? MachineMenuItemMetadata else { return nil }
+            return (item, metadata)
+        }
         let presentationItems = enginesMenu.items.compactMap { item -> (item: NSMenuItem, metadata: EngineMenuItemMetadata)? in
             guard let metadata = item.representedObject as? EngineMenuItemMetadata else { return nil }
             return (item, metadata)
         }
-        let expectedItemCount = snapshot.engines.reduce(0) { count, engine in
+        let expectedMachineItemCount = snapshot.machineCharts.isEmpty ? 0 : 1 + snapshot.machineCharts.count
+        let expectedEngineItemCount = snapshot.engines.reduce(0) { count, engine in
             count + 3 + engine.charts.count + engine.metricLines.count
         }
-        guard presentationItems.count == expectedItemCount else { return false }
+        guard machineItems.count == expectedMachineItemCount,
+              presentationItems.count == expectedEngineItemCount else { return false }
 
         var updates: [() -> Void] = []
+        for entry in machineItems {
+            guard case .chart(let label) = entry.metadata.kind else { continue }
+            guard let row = snapshot.machineCharts.first(where: { $0.label == label }),
+                  let chartView = entry.item.view as? MetricChartView else {
+                return false
+            }
+            updates.append {
+                entry.item.title = row.label
+                chartView.update(with: row)
+            }
+        }
         for entry in presentationItems {
             let item = entry.item
             let metadata = entry.metadata
@@ -779,22 +847,28 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         return announcementSignature(previous) != announcementSignature(snapshot)
     }
 
-    private func announcementSignature(_ snapshot: MenuSnapshot) -> [EngineAnnouncementSignature] {
-        snapshot.engines.map {
-            EngineAnnouncementSignature(
-                heading: $0.heading,
-                identity: $0.identity,
-                charts: $0.charts,
-                metricLines: $0.metricLines,
-                actionID: $0.actionID
-            )
-        }
+    private func announcementSignature(_ snapshot: MenuSnapshot) -> ([EngineAnnouncementSignature], [MetricChartRow]) {
+        (
+            snapshot.engines.map {
+                EngineAnnouncementSignature(
+                    heading: $0.heading,
+                    identity: $0.identity,
+                    charts: $0.charts,
+                    metricLines: $0.metricLines,
+                    actionID: $0.actionID
+                )
+            },
+            snapshot.machineCharts
+        )
     }
 
-    private func metricSignature(_ snapshot: MenuSnapshot) -> [EngineMetricSignature] {
-        snapshot.engines.map {
-            EngineMetricSignature(charts: $0.charts, metricLines: $0.metricLines)
-        }
+    private func metricSignature(_ snapshot: MenuSnapshot) -> ([EngineMetricSignature], [MetricChartRow]) {
+        (
+            snapshot.engines.map {
+                EngineMetricSignature(charts: $0.charts, metricLines: $0.metricLines)
+            },
+            snapshot.machineCharts
+        )
     }
 
     private func makeMenuSnapshot() -> MenuSnapshot {
@@ -849,11 +923,16 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 heading: "\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))",
                 identity: MenuPresentation.identity(instance, instanceMetrics),
                 uptime: MenuPresentation.uptime(instance, instanceMetrics),
-                charts: MetricChartPresentation.rows(instanceMetrics),
+                charts: MetricChartPresentation.engineRows(instanceMetrics),
                 metricLines: MenuPresentation.metricsLines(instanceMetrics),
-                actionID: actionID
+                actionID: actionID,
+                harnessLaunchable: HarnessLaunch.make(instance: instance, metrics: instanceMetrics) != nil
             )
         }
+
+        let machineCharts = isDaemonConnected
+            ? MetricChartPresentation.machineRows(instances.map { $0.instanceId.flatMap { metrics[$0] } })
+            : []
 
         return MenuSnapshot(
             lifecycle: lifecycle,
@@ -864,6 +943,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             lastStartedInstanceID: lastStartedInstanceID,
             isDaemonConnected: isDaemonConnected,
             runningCount: isDaemonConnected ? instances.filter { $0.state.isRunning }.count : 0,
+            machineCharts: machineCharts,
             engines: isDaemonConnected ? engineSnapshots : [],
             aliases: isDaemonConnected ? aliases : []
         )
@@ -904,6 +984,23 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             enginesItem.isEnabled = true
             let enginesMenu = NSMenu(title: "Engines")
             enginesMenu.delegate = self
+            if !snapshot.machineCharts.isEmpty {
+                enginesMenu.addItem(machinePresentationItem(title: "Machine", kind: .heading))
+                for row in snapshot.machineCharts {
+                    let chartItem = NSMenuItem(title: row.label, action: nil, keyEquivalent: "")
+                    chartItem.isEnabled = false
+                    chartItem.representedObject = MachineMenuItemMetadata(kind: .chart(label: row.label))
+                    let chartView = MetricChartView(
+                        frame: NSRect(x: 0, y: 0, width: 360, height: 54),
+                        row: row
+                    )
+                    chartItem.view = chartView
+                    chartItem.toolTip = chartView.accessibilitySummary
+                    chartItem.setAccessibilityLabel(chartView.accessibilitySummary)
+                    enginesMenu.addItem(chartItem)
+                }
+                enginesMenu.addItem(NSMenuItem.separator())
+            }
             if instances.isEmpty {
                 enginesMenu.addItem(disabledItem("No engine instances"))
             } else {
@@ -924,7 +1021,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                         engineIndex: engineIndex,
                         kind: .uptime
                     ))
-                    for row in MetricChartPresentation.rows(instanceMetrics) {
+                    for row in MetricChartPresentation.engineRows(instanceMetrics) {
                         let chartItem = NSMenuItem(title: row.label, action: nil, keyEquivalent: "")
                         chartItem.isEnabled = false
                         chartItem.representedObject = EngineMenuItemMetadata(
@@ -949,6 +1046,12 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                         ))
                     }
                     if let id = instance.instanceId, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if HarnessLaunch.make(instance: instance, metrics: instanceMetrics) != nil {
+                            let harness = NSMenuItem(title: "Launch Harness", action: #selector(launchHarnessItem(_:)), keyEquivalent: "")
+                            harness.target = self
+                            harness.representedObject = id
+                            enginesMenu.addItem(harness)
+                        }
                         let stop = NSMenuItem(title: "Stop \(id)", action: #selector(stopInstanceItem(_:)), keyEquivalent: "")
                         stop.target = self
                         stop.representedObject = id
@@ -1039,6 +1142,12 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         return item
     }
 
+    private func machinePresentationItem(title: String, kind: MachineMenuItemMetadata.Kind) -> NSMenuItem {
+        let item = disabledItem(title)
+        item.representedObject = MachineMenuItemMetadata(kind: kind)
+        return item
+    }
+
     @objc private func startSpinloopItem() {
         _ = startSpinloop()
     }
@@ -1067,6 +1176,11 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func viewLogsItem(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         _ = showLogs(id)
+    }
+
+    @objc private func launchHarnessItem(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        launchHarness(instanceId: id)
     }
 
     @objc private func confirmStopAll() {
@@ -1110,6 +1224,7 @@ public enum AppSettings {
     public static let daemonURLKey = "spinloop.daemonURL"
     public static let cliPathKey = "spinloop.cliPath"
     public static let socketPathKey = "spinloop.socketPath"
+    public static let terminalProgramKey = "spinloop.terminalProgram"
 }
 
 @MainActor
