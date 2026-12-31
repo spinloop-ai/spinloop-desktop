@@ -84,15 +84,43 @@ struct WindowPresentationTests {
         controller.settingsWindowController?.show()
         await controller.logWindowController?.show(instanceId: "one").value
         await controller.aboutWindowController?.show().value
+        controller.showMetrics()
 
-        #expect(presentations == 3)
-        #expect(centeredWindows.count == 3)
+        #expect(presentations == 4)
+        #expect(centeredWindows.count == 4)
         let settingsWindow = try #require(controller.settingsWindowController?.window)
         let logsWindow = try #require(controller.logWindowController?.window)
         let aboutWindow = try #require(controller.aboutWindowController?.window)
+        let metricsWindow = try #require(controller.metricsWindowController?.window)
         #expect(centeredWindows[0] === settingsWindow)
         #expect(centeredWindows[1] === logsWindow)
         #expect(centeredWindows[2] === aboutWindow)
+        #expect(centeredWindows[3] === metricsWindow)
+    }
+
+    @Test func testMetricsReusesWindowWhenPresentedAgain() throws {
+        var presentedWindows: [NSWindow] = []
+        let presentation = WindowPresentation(
+            activate: { },
+            orderFront: { presentedWindows.append($0) }
+        )
+        let controller = MetricsWindowController(
+            windowPresentation: presentation,
+            showLogs: { _ in }
+        )
+        let snapshot = MetricsWindowSnapshot(
+            isDaemonConnected: false,
+            machineCharts: [],
+            engines: []
+        )
+
+        controller.show(snapshot: snapshot)
+        controller.show(snapshot: snapshot)
+
+        let window = try #require(controller.window)
+        #expect(presentedWindows.count == 2)
+        #expect(presentedWindows[0] === window)
+        #expect(presentedWindows[1] === window)
     }
 
     @Test func testAboutReusesWindowWhenPresentedAgain() async throws {
