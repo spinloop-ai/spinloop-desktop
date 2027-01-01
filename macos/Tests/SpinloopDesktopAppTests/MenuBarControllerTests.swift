@@ -1084,8 +1084,9 @@ struct MenuBarControllerTests {
         let image = try #require(status.image)
         #expect(image.accessibilityDescription == "2 engines running")
         #expect(!image.isTemplate)
-        if #available(macOS 27.0, *) {
-            #expect(status.preferredImageVisibility == .visible)
+        if status.responds(to: NSSelectorFromString("preferredImageVisibility")) {
+            let visibility = status.value(forKey: "preferredImageVisibility") as? NSNumber
+            #expect(visibility?.intValue == 1)
         }
         let rendered = NSImage(size: NSSize(width: 24, height: 24))
         rendered.lockFocus()

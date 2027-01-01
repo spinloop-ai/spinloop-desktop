@@ -1228,8 +1228,11 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             .withSymbolConfiguration(configuration)
         item.image?.size = NSSize(width: 12, height: 12)
         item.image?.isTemplate = false
-        if #available(macOS 27.0, *) {
-            item.preferredImageVisibility = .visible
+        // NSMenuItem.preferredImageVisibility only exists in the macOS 27 SDK,
+        // so the package sets it through KVC and keeps building on older SDKs.
+        // Raw value 1 is NSMenuItemImageVisibilityVisible (.visible).
+        if item.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
+            item.setValue(1, forKey: "preferredImageVisibility")
         }
         return item
     }
