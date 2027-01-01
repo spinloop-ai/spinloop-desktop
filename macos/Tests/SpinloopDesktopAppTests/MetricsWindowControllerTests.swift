@@ -366,7 +366,15 @@ struct MetricsWindowControllerTests {
             engines: [makeEngineSnapshot(identity: longIdentity, speed: nil, prompt: nil, metricLines: [])]
         ))
         let window = try #require(controller.window)
-        window.setContentSize(NSSize(width: 420, height: 320))
+        window.setFrame(
+            NSRect(
+                x: window.frame.minX,
+                y: window.frame.minY,
+                width: window.minSize.width,
+                height: window.minSize.height
+            ),
+            display: true
+        )
         window.contentView?.layoutSubtreeIfNeeded()
         controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
 
@@ -376,6 +384,7 @@ struct MetricsWindowControllerTests {
         #expect(identity.bounds.height > 16)
         #expect(identity.bounds.width <= engine.container.bounds.width + 4)
         #expect(window.contentView?.bounds.width == 420)
+        #expect(try #require(window.contentView?.bounds.height) <= 320)
         let scroll = try #require(window.contentView?.subviews.compactMap { $0 as? NSScrollView }.first)
         #expect(scroll.hasHorizontalScroller == false)
     }
