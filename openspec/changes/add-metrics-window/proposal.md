@@ -6,7 +6,7 @@ The **Engines** submenu is transient — it closes on the next click — and the
 
 ## What Changes
 
-- Add a top-level **Show Metrics** command to the menu, placed after **Aliases** (and after the connection status items when the daemon is not connected), enabled at all times; the window explains the no-data states itself.
+- Add a top-level **Show Metrics** command as the first menu item, followed immediately by a separator before the daemon lifecycle and connection status items, enabled at all times; the window explains the no-data states itself.
 - Add one reusable native window, owned by `MenuBarController`, titled **Metrics**, that shows the machine CPU, memory, and GPU charts followed by a section for every running engine: the heading `<instanceId> — running`, Identity and Uptime rows, that engine's speed and prompt charts, and its supplementary metric lines — all computed with the same rules as the submenu's sections. Stopped and crashed engines get no section.
 - Keep the open window current: every menu update pushes the latest snapshot to the window in place, without moving focus or adding new accessibility announcements.
 - When the daemon disconnects the window states that it is not connected; when no engine is running it states that; reconnection restores the sections.

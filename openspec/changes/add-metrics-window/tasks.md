@@ -9,7 +9,7 @@
 
 ## 2. Menu integration
 
-- [x] 2.1 Add an enabled top-level **Show Metrics** item immediately before **Settings…**, present whether or not the daemon is connected, opening the window through `MenuBarController.showMetrics()`; remove the per-engine **Details…** items; verify menu tests cover placement in both connection states and the absence of details items
+- [x] 2.1 Add an enabled top-level **Show Metrics** item as the first menu item, followed by a separator before daemon lifecycle and connection status items, present whether or not the daemon is connected, opening the window through `MenuBarController.showMetrics()`; remove the per-engine **Details…** items; verify menu tests cover placement in both connection states and the absence of details items
 - [x] 2.2 Share the existing `WindowPresentation` so the window activates, centres, and comes forward like the other native windows, without changing `MenuBarController`'s convenience-init signature; verify the public-compatibility surface is unchanged and the reuse behaviour is tested
 
 ## 3. Live updates

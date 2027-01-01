@@ -3,15 +3,15 @@
 ## ADDED Requirements
 
 ### Requirement: Show Metrics command in the menu
-The application SHALL provide an enabled top-level **Show Metrics** command placed after the **Aliases** command when present and otherwise after the connection status items, immediately before **Settings…**. The command SHALL be enabled whether or not the daemon is connected; the metrics window explains the no-data states itself.
+The application SHALL provide an enabled top-level **Show Metrics** command as the first menu item, followed immediately by a separator before the daemon lifecycle and connection status items. The command SHALL be enabled whether or not the daemon is connected; the metrics window explains the no-data states itself.
 
 #### Scenario: Command present when connected
-- **WHEN** the daemon is connected and the menu is built
-- **THEN** the top-level menu contains an enabled **Show Metrics** item between **Aliases** and **Settings…**
+- **WHEN** the daemon is connected and running and the menu is built
+- **THEN** the first item is enabled **Show Metrics**, the second is a separator, and **Stop Spinloop** and **Daemon: running** follow
 
 #### Scenario: Command present when not connected
 - **WHEN** the daemon is not connected and the menu is built
-- **THEN** the top-level menu contains an enabled **Show Metrics** item before **Settings…**
+- **THEN** the first item is enabled **Show Metrics** and the second is a separator before **Start Spinloop** and the connection status items
 
 ## MODIFIED Requirements
 

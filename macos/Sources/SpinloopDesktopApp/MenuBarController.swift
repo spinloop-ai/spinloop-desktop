@@ -996,6 +996,11 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func rebuildMenu(_ snapshot: MenuSnapshot) {
         menu.removeAllItems()
+        let showMetrics = NSMenuItem(title: "Show Metrics", action: #selector(showMetricsItem(_:)), keyEquivalent: "")
+        showMetrics.target = self
+        showMetrics.isEnabled = true
+        menu.addItem(showMetrics)
+        menu.addItem(NSMenuItem.separator())
         if snapshot.lifecycle.startVisible {
             let startDaemon = NSMenuItem(title: "Start Spinloop", action: #selector(startSpinloopItem), keyEquivalent: "")
             startDaemon.target = self
@@ -1141,10 +1146,6 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             aliasesItem.submenu = aliasesMenu
             menu.addItem(aliasesItem)
         }
-        let showMetrics = NSMenuItem(title: "Show Metrics", action: #selector(showMetricsItem(_:)), keyEquivalent: "")
-        showMetrics.target = self
-        showMetrics.isEnabled = true
-        menu.addItem(showMetrics)
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)

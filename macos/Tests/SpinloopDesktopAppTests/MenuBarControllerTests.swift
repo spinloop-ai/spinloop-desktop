@@ -881,32 +881,44 @@ struct MenuBarControllerTests {
         #expect(client.logRequests == ["engine-1"])
     }
 
-    @Test func testShowMetricsSitsAfterAliasesAndBeforeSettings() async throws {
-        let client = FakeDaemonClient()
-        client.instances = [EngineInstance(instanceId: "engine-1", state: .running)]
-        let (controller, _, _) = makeController(client: client)
+    @Test func testShowMetricsIsFirstWithSeparatorBeforeDaemonItems() async throws {
+        let lifecycle = FakeDaemonProcessController()
+        lifecycle.state = .running
+        let (controller, _, _) = makeController(
+            connection: harnessConnection(),
+            daemonProcessController: lifecycle
+        )
         await controller.refresh().value
 
-        let titles = controller.menu.items.map(\.title)
+        let items = controller.menu.items
+        #expect(items.count >= 5)
+        #expect(items[0].title == "Show Metrics")
+        #expect(items[0].isEnabled == true)
+        #expect(items[1].isSeparatorItem)
+        #expect(items[2].title == "Stop Spinloop")
+        #expect(items[3].title == "Daemon: running")
+        #expect(items[4].isSeparatorItem)
+
+        let titles = items.map(\.title)
+        #expect(titles.filter { $0 == "Show Metrics" }.count == 1)
         let aliasesIndex = try #require(titles.firstIndex(of: "Aliases"))
-        let metricsIndex = try #require(titles.firstIndex(of: "Show Metrics"))
         let settingsIndex = try #require(titles.firstIndex(of: "Settings…"))
-        #expect(aliasesIndex < metricsIndex)
-        #expect(metricsIndex < settingsIndex)
-        #expect(controller.menu.items[metricsIndex].isEnabled == true)
+        #expect(aliasesIndex + 1 == settingsIndex)
     }
 
-    @Test func testShowMetricsSitsBeforeSettingsWhenDisconnected() async throws {
+    @Test func testShowMetricsIsFirstWithSeparatorWhenDisconnected() async throws {
         let client = FakeDaemonClient()
         client.pingError = DaemonClientError.transportFailure
         let (controller, _, _) = makeController(client: client)
         await controller.refresh().value
 
-        let titles = controller.menu.items.map(\.title)
-        let metricsIndex = try #require(titles.firstIndex(of: "Show Metrics"))
-        let settingsIndex = try #require(titles.firstIndex(of: "Settings…"))
-        #expect(metricsIndex < settingsIndex)
-        #expect(controller.menu.items[metricsIndex].isEnabled == true)
+        let items = controller.menu.items
+        #expect(items.count >= 3)
+        #expect(items[0].title == "Show Metrics")
+        #expect(items[0].isEnabled == true)
+        #expect(items[1].isSeparatorItem)
+        #expect(items[2].title == "Start Spinloop")
+        #expect(items.map(\.title).filter { $0 == "Show Metrics" }.count == 1)
     }
 
     @Test func testEngineSectionsOfferNoDetailsItem() async {

@@ -6,7 +6,7 @@ Desktop companions for [Spinloop](https://spinloop.ai), starting with a native m
 
 Spinloop engines are controlled from the terminal today. Spinloop Desktop puts them in your menu bar, so you can see what's running and stay in control without memorising commands or keeping a shell open.
 
-- **At-a-glance status** — see which engines are running, with live CPU, memory, GPU, generation-speed, and prompt gauges, plus sparklines when history is available. **Show Metrics** opens a window that keeps the machine charts and every running engine's figures on screen.
+- **At-a-glance status** — see which engines are running, with live CPU, memory, GPU, generation-speed, and prompt gauges, plus sparklines when history is available. **Show Metrics** at the top of the menu opens a window that keeps the machine charts and every running engine's figures on screen.
 - **Start and stop from the menu bar** — launch engines from your existing Spinloop aliases, stop individual instances, or stop all engines behind a confirmation.
 - **Logs on demand** — view the recent log tail for any instance in a native window, or follow logs live as new output arrives.
 - **Safe with your setup** — connects to your existing Spinloop daemon over a local socket or HTTP(S). It starts its own daemon only when none is running and never stops daemons or engines it doesn't own. Aliases, credentials, and configuration stay on the daemon.
