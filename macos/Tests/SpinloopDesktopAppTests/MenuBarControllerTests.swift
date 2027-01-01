@@ -14,6 +14,30 @@ private func allMenuItems(_ menu: NSMenu) -> [NSMenuItem] {
     }
 }
 
+private func allMenus(_ menu: NSMenu) -> [NSMenu] {
+    var result = [menu]
+    for item in menu.items {
+        if let submenu = item.submenu {
+            result.append(contentsOf: allMenus(submenu))
+        }
+    }
+    return result
+}
+
+private func hasAdjacentSeparators(_ menu: NSMenu) -> Bool {
+    zip(menu.items, menu.items.dropFirst()).contains { $0.isSeparatorItem && $1.isSeparatorItem }
+}
+
+private func isRunningEngineStatusTitle(_ title: String) -> Bool {
+    title == "Engines running" ||
+        title == "1 engine running" ||
+        title.hasSuffix(" engines running")
+}
+
+private func isRunningEngineStatusItem(_ item: NSMenuItem) -> Bool {
+    isRunningEngineStatusTitle(item.title)
+}
+
 private func drainMainQueue() async {
     await withCheckedContinuation { continuation in
         DispatchQueue.main.async {
@@ -414,7 +438,7 @@ struct MenuBarControllerTests {
         #expect(!allMenuItems(controller.menu).contains { $0.title == "Start Spinloop" })
         let runningStop = try #require(allMenuItems(controller.menu).first { $0.title == "Stop Spinloop" })
         #expect(runningStop.isEnabled)
-        #expect(allMenuItems(controller.menu).contains { $0.title == "Daemon: running" })
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Daemon: running" })
 
         lifecycle.state = .stopping
         await controller.refresh().value
@@ -428,6 +452,88 @@ struct MenuBarControllerTests {
         #expect(!allMenuItems(controller.menu).contains { $0.title == "Start Spinloop" })
         let startingStop = try #require(allMenuItems(controller.menu).first { $0.title == "Stop Spinloop" })
         #expect(startingStop.isEnabled)
+    }
+
+    @Test func testStopSpinloopShowsConfirmationWithRunningEngines() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        let lifecycle = FakeDaemonProcessController()
+        lifecycle.state = .running
+        let (controller, _, _) = makeController(
+            client: client,
+            connection: harnessConnection(),
+            daemonProcessController: lifecycle
+        )
+        await controller.refresh().value
+        var presentedAlert: NSAlert?
+        controller.runAlert = { alert in
+            presentedAlert = alert
+            return .alertFirstButtonReturn
+        }
+        let stop = try #require(controller.menu.items.first { $0.title == "Stop Spinloop" })
+        let action = try #require(stop.action)
+
+        #expect(NSApplication.shared.sendAction(action, to: stop.target, from: stop))
+
+        let alert = try #require(presentedAlert)
+        #expect(alert.messageText == "Stop Spinloop daemon?")
+        #expect(alert.informativeText.contains("engines"))
+        #expect(lifecycle.stopConfirmations.isEmpty)
+        #expect(lifecycle.state == .running)
+    }
+
+    @Test func testQuitWithRunningEnginesRequiresConfirmation() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        var alerts: [NSAlert] = []
+        var terminationCount = 0
+        controller.terminateApplication = { terminationCount += 1 }
+        controller.runAlert = { alert in
+            alerts.append(alert)
+            return .alertFirstButtonReturn
+        }
+        let quit = try #require(controller.menu.items.first { $0.title == "Quit Spinloop Desktop" })
+        let action = try #require(quit.action)
+
+        #expect(NSApplication.shared.sendAction(action, to: quit.target, from: quit))
+
+        #expect(terminationCount == 0)
+        #expect(alerts.count == 1)
+        #expect(alerts[0].messageText == "Quit Spinloop Desktop?")
+        #expect(alerts[0].informativeText == "1 engine is running. Quit anyway?")
+
+        client.instances.append(EngineInstance(instanceId: "two", state: .running))
+        await controller.refresh().value
+        controller.runAlert = { alert in
+            alerts.append(alert)
+            return .alertSecondButtonReturn
+        }
+        controller.quit()
+
+        #expect(terminationCount == 1)
+        #expect(alerts.count == 2)
+        #expect(alerts[1].informativeText == "2 engines are running. Quit anyway?")
+    }
+
+    @Test func testQuitWithoutRunningEnginesSkipsAdditionalConfirmation() async {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .stopped)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        var alertCount = 0
+        var terminationCount = 0
+        controller.runAlert = { _ in
+            alertCount += 1
+            return .alertSecondButtonReturn
+        }
+        controller.terminateApplication = { terminationCount += 1 }
+
+        controller.quit()
+
+        #expect(alertCount == 0)
+        #expect(terminationCount == 1)
     }
 
     @Test func testLaunchStartsOwnedDaemonWhenUDSSocketIsAbsent() async throws {
@@ -881,7 +987,7 @@ struct MenuBarControllerTests {
         #expect(client.logRequests == ["engine-1"])
     }
 
-    @Test func testShowMetricsIsFirstWithSeparatorBeforeDaemonItems() async throws {
+    @Test func testMenuPlacesDaemonSectionAboveQuitWhenNoEnginesRun() async throws {
         let lifecycle = FakeDaemonProcessController()
         lifecycle.state = .running
         let (controller, _, _) = makeController(
@@ -891,34 +997,161 @@ struct MenuBarControllerTests {
         await controller.refresh().value
 
         let items = controller.menu.items
-        #expect(items.count >= 5)
+        #expect(items.count == 11)
         #expect(items[0].title == "Show Metrics")
         #expect(items[0].isEnabled == true)
         #expect(items[1].isSeparatorItem)
-        #expect(items[2].title == "Stop Spinloop")
-        #expect(items[3].title == "Daemon: running")
+        #expect(items[2].title == "Engines (0 running)")
+        #expect(items[3].title == "Aliases")
         #expect(items[4].isSeparatorItem)
+        #expect(items[5].title == "Settings…")
+        #expect(items[6].title == "About…")
+        #expect(items[7].isSeparatorItem)
+        #expect(items[8].title == "Stop Spinloop")
+        #expect(items[9].isSeparatorItem)
+        #expect(items[10].title == "Quit Spinloop Desktop")
 
         let titles = items.map(\.title)
         #expect(titles.filter { $0 == "Show Metrics" }.count == 1)
-        let aliasesIndex = try #require(titles.firstIndex(of: "Aliases"))
-        let settingsIndex = try #require(titles.firstIndex(of: "Settings…"))
-        #expect(aliasesIndex + 1 == settingsIndex)
+        #expect(!titles.contains(where: isRunningEngineStatusTitle))
+        #expect(!titles.contains("Daemon: running"))
+        #expect(allMenus(controller.menu).allSatisfy { !hasAdjacentSeparators($0) })
     }
 
-    @Test func testShowMetricsIsFirstWithSeparatorWhenDisconnected() async throws {
+    @Test func testMenuPlacesDaemonStatusAboveQuitWhenDisconnected() async throws {
         let client = FakeDaemonClient()
         client.pingError = DaemonClientError.transportFailure
         let (controller, _, _) = makeController(client: client)
         await controller.refresh().value
+        await controller.refresh().value
 
         let items = controller.menu.items
-        #expect(items.count >= 3)
+        #expect(items.count == 10)
         #expect(items[0].title == "Show Metrics")
         #expect(items[0].isEnabled == true)
         #expect(items[1].isSeparatorItem)
-        #expect(items[2].title == "Start Spinloop")
+        #expect(items[2].title == "Settings…")
+        #expect(items[3].title == "About…")
+        #expect(items[4].isSeparatorItem)
+        #expect(items[5].title == "Start Spinloop")
+        #expect(items[6].title == "Daemon request failed; check the daemon connection.")
+        #expect(items[7].title == "Not connected to a daemon")
+        #expect(items[8].isSeparatorItem)
+        #expect(items[9].title == "Quit Spinloop Desktop")
         #expect(items.map(\.title).filter { $0 == "Show Metrics" }.count == 1)
+        #expect(!items.contains(where: isRunningEngineStatusItem))
+        #expect(allMenus(controller.menu).allSatisfy { !hasAdjacentSeparators($0) })
+    }
+
+    @Test func testRunningEngineStatusIsGreenAndImmediatelyAboveShowMetrics() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "running-one", state: .running),
+            EngineInstance(instanceId: "running-two", state: .running),
+            EngineInstance(instanceId: "stopped", state: .stopped)
+        ]
+        let lifecycle = FakeDaemonProcessController()
+        lifecycle.state = .running
+        let (controller, _, _) = makeController(
+            client: client,
+            connection: harnessConnection(),
+            daemonProcessController: lifecycle
+        )
+        await controller.refresh().value
+
+        let items = controller.menu.items
+        let status = try #require(items.first(where: isRunningEngineStatusItem))
+        #expect(items.count == 12)
+        #expect(items[0] === status)
+        #expect(status.title == "2 engines running")
+        #expect(!status.isEnabled)
+        #expect(items[1].title == "Show Metrics")
+        #expect(items[1].isEnabled)
+        #expect(items[2].isSeparatorItem)
+        #expect(items[3].title == "Engines (2 running)")
+        #expect(items[4].title == "Aliases")
+        #expect(items[5].isSeparatorItem)
+        #expect(items[6].title == "Settings…")
+        #expect(items[7].title == "About…")
+        #expect(items[8].isSeparatorItem)
+        #expect(items[9].title == "Stop Spinloop")
+        #expect(items[10].isSeparatorItem)
+        #expect(items[11].title == "Quit Spinloop Desktop")
+        #expect(items.filter(isRunningEngineStatusItem).count == 1)
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Daemon: running" })
+        #expect(allMenus(controller.menu).allSatisfy { !hasAdjacentSeparators($0) })
+
+        let image = try #require(status.image)
+        #expect(image.accessibilityDescription == "2 engines running")
+        #expect(!image.isTemplate)
+        if status.responds(to: NSSelectorFromString("preferredImageVisibility")) {
+            let visibility = status.value(forKey: "preferredImageVisibility") as? NSNumber
+            #expect(visibility?.intValue == 1)
+        }
+        let rendered = NSImage(size: NSSize(width: 24, height: 24))
+        rendered.lockFocus()
+        image.draw(in: NSRect(origin: .zero, size: rendered.size))
+        rendered.unlockFocus()
+        let data = try #require(rendered.tiffRepresentation)
+        let bitmap = try #require(NSBitmapImageRep(data: data))
+        let actual = try #require(bitmap.colorAt(
+            x: bitmap.pixelsWide / 2,
+            y: bitmap.pixelsHigh / 2
+        ))
+        let expectedImage = NSImage(size: rendered.size)
+        expectedImage.lockFocus()
+        NSColor.systemGreen.setFill()
+        NSBezierPath(ovalIn: NSRect(origin: .zero, size: expectedImage.size)).fill()
+        expectedImage.unlockFocus()
+        let expectedData = try #require(expectedImage.tiffRepresentation)
+        let expectedBitmap = try #require(NSBitmapImageRep(data: expectedData))
+        let expected = try #require(expectedBitmap.colorAt(
+            x: expectedBitmap.pixelsWide / 2,
+            y: expectedBitmap.pixelsHigh / 2
+        ))
+        #expect(abs(actual.redComponent - expected.redComponent) < 0.01)
+        #expect(abs(actual.greenComponent - expected.greenComponent) < 0.01)
+        #expect(abs(actual.blueComponent - expected.blueComponent) < 0.01)
+        #expect(actual.alphaComponent == 1)
+    }
+
+    @Test func testRunningEngineStatusAppearsAndDisappearsWithEngineState() async {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .stopped)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        #expect(controller.menu.items[0].title == "Show Metrics")
+        #expect(!controller.menu.items.contains(where: isRunningEngineStatusItem))
+
+        client.instances[0].state = .running
+        await controller.refresh().value
+        #expect(controller.menu.items[0].title == "1 engine running")
+        #expect(controller.menu.items[1].title == "Show Metrics")
+
+        client.instances.append(EngineInstance(instanceId: "two", state: .running))
+        await controller.refresh().value
+        #expect(controller.menu.items[0].title == "2 engines running")
+        #expect(controller.menu.items[1].title == "Show Metrics")
+
+        for index in client.instances.indices {
+            client.instances[index].state = .stopped
+        }
+        await controller.refresh().value
+        #expect(controller.menu.items[0].title == "Show Metrics")
+        #expect(!controller.menu.items.contains(where: isRunningEngineStatusItem))
+    }
+
+    @Test func testRunningEngineStatusDisappearsWhenDaemonDisconnects() async {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        #expect(controller.menu.items[0].title == "1 engine running")
+
+        client.pingError = DaemonClientError.transportFailure
+        await controller.refresh().value
+        #expect(controller.menu.items[0].title == "Show Metrics")
+        #expect(!controller.menu.items.contains(where: isRunningEngineStatusItem))
     }
 
     @Test func testEngineSectionsOfferNoDetailsItem() async {
@@ -1265,18 +1498,76 @@ struct MenuBarControllerTests {
         #expect(updatedChartViews.contains { $0.row.label == "Speed" && $0.row.current == 10 })
         #expect(updatedChartViews.contains { $0.row.label == "Prompt" && $0.row.current == 90 })
 
-        client.instances[0].state = .stopped
-        client.metricsResponse.uptimeSeconds = 3
-        await controller.refresh().value
-        #expect(originalEnginesItem.title == "Engines (0 running)")
-        #expect(originalEnginesMenu.items.contains { $0.title == "one — stopped" })
-        #expect(originalEnginesMenu.items.contains { $0.title == "Uptime: 3s" })
-        #expect(originalEnginesItem.submenu === originalEnginesMenu)
-
         controller.menuDidClose(originalEnginesMenu)
         controller.menuDidClose(controller.menu)
         await drainMainQueue()
         #expect(controller.menu.items.first { $0.title.hasPrefix("Engines (") } === originalEnginesItem)
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+    }
+
+    @Test func testRunningEngineStatusAppearanceDefersRebuildUntilMenuCloses() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "one", state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalItems = controller.menu.items
+        let originalStatus = try #require(originalItems.first(where: isRunningEngineStatusItem))
+        #expect(originalStatus.title == "1 engine running")
+        let originalEnginesItem = try #require(originalItems.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+
+        controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalEnginesMenu)
+        client.instances[0].state = .stopped
+        await controller.refresh().value
+
+        #expect(controller.menu.items.count == originalItems.count)
+        for (current, original) in zip(controller.menu.items, originalItems) {
+            #expect(current === original)
+        }
+        #expect(controller.menu.items[0] === originalStatus)
+        #expect(originalEnginesItem.title == "Engines (1 running)")
+        #expect(originalEnginesItem.submenu === originalEnginesMenu)
+
+        controller.menuDidClose(originalEnginesMenu)
+        await drainMainQueue()
+        #expect(controller.menu.items[0] === originalStatus)
+
+        controller.menuDidClose(controller.menu)
+        await drainMainQueue()
+        #expect(controller.menu.items[0].title == "Show Metrics")
+        #expect(!controller.menu.items.contains(where: isRunningEngineStatusItem))
+        let updatedEnginesItem = try #require(controller.menu.items.first { $0.title == "Engines (0 running)" })
+        #expect(updatedEnginesItem !== originalEnginesItem)
+    }
+
+    @Test func testRunningEngineStatusCountUpdatesInPlaceWhileMenuIsOpen() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "one", state: .running),
+            EngineInstance(instanceId: "two", state: .stopped)
+        ]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let originalItems = controller.menu.items
+        let originalStatus = try #require(originalItems.first(where: isRunningEngineStatusItem))
+        let originalEnginesItem = try #require(originalItems.first { $0.title.hasPrefix("Engines (") })
+        let originalEnginesMenu = try #require(originalEnginesItem.submenu)
+        #expect(originalStatus.title == "1 engine running")
+
+        controller.menuWillOpen(controller.menu)
+        controller.menuWillOpen(originalEnginesMenu)
+        client.instances[1].state = .running
+        await controller.refresh().value
+
+        #expect(controller.menu.items.count == originalItems.count)
+        for (current, original) in zip(controller.menu.items, originalItems) {
+            #expect(current === original)
+        }
+        #expect(controller.menu.items[0] === originalStatus)
+        #expect(originalStatus.title == "2 engines running")
+        #expect(originalStatus.image?.accessibilityDescription == "2 engines running")
+        #expect(originalEnginesItem.title == "Engines (2 running)")
         #expect(originalEnginesItem.submenu === originalEnginesMenu)
     }
 

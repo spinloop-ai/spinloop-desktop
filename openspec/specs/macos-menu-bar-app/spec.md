@@ -729,12 +729,70 @@ Settings SHALL include a **Terminal program** field that stores the terminal-pro
 - **THEN** `spinloop.terminalProgram` is removed and harness launches return to auto-detection
 
 ### Requirement: Show Metrics command in the menu
-The application SHALL provide an enabled top-level **Show Metrics** command as the first menu item, followed immediately by a separator before the daemon lifecycle and connection status items. The command SHALL be enabled whether or not the daemon is connected; the metrics window explains the no-data states itself.
+The application SHALL provide an enabled top-level **Show Metrics** command, followed immediately by a separator before **Settings…** and **About…**. The command SHALL be enabled whether or not the daemon is connected. It SHALL be the first menu item when no engines are running or the daemon is disconnected, and SHALL immediately follow the running-engine status item when at least one engine is running. The metrics window explains the no-data states itself.
 
 #### Scenario: Command present when connected
-- **WHEN** the daemon is connected and running and the menu is built
-- **THEN** the first item is enabled **Show Metrics**, the second is a separator, and **Stop Spinloop** and **Daemon: running** follow
+- **WHEN** the daemon is connected and reports two running engines and the menu is built
+- **THEN** the first item is **2 engines running**, the second is enabled **Show Metrics**, and the third is a separator before **Settings…** and **About…**
+- **AND** no **Daemon: running** item is shown
 
 #### Scenario: Command present when not connected
 - **WHEN** the daemon is not connected and the menu is built
-- **THEN** the first item is enabled **Show Metrics** and the second is a separator before **Start Spinloop** and the connection status items
+- **THEN** the first item is enabled **Show Metrics** and the second is a separator before **Settings…** and **About…**
+
+### Requirement: Running-engine status menu item
+The application SHALL show one disabled top-level status item with a green circle icon immediately above **Show Metrics** when a ping-verified daemon reports running engines. The title SHALL be **1 engine running** for one and **N engines running** for N greater than one. It SHALL NOT show the item otherwise or show **Daemon: running**. Adding or removing it SHALL wait until all open menus close.
+
+#### Scenario: One engine is running
+- **WHEN** the connected daemon reports one running engine and the menu is built
+- **THEN** the first item is the disabled **1 engine running** status with a green circle icon, the second is enabled **Show Metrics**, and the third is a separator
+
+#### Scenario: Multiple engines are running
+- **WHEN** the connected daemon reports two running engines and the menu is built
+- **THEN** the first item is the disabled **2 engines running** status with a green circle icon, the second is enabled **Show Metrics**, and the third is a separator
+- **AND** exactly one running-engine status item is shown and no **Daemon: running** item is shown
+
+#### Scenario: No engines are running
+- **WHEN** the connected daemon reports only stopped, crashed, idle, or otherwise non-running engines
+- **THEN** no running-engine status item is shown and **Show Metrics** is the first item
+
+#### Scenario: Daemon disconnects with a previously running engine
+- **WHEN** a later ping fails after the status item was shown
+- **THEN** the status item is removed and **Show Metrics** becomes the first item
+
+#### Scenario: Running count changes between positive values
+- **WHEN** the running count changes from one to two while a menu is open and no other menu structure changes
+- **THEN** the existing status item is retained and its title updates to **2 engines running** in place
+- **AND** the engine submenu title updates to **Engines (2 running)**
+
+#### Scenario: Running state changes while a menu is open
+- **WHEN** the last running engine stops or the first engine starts while any application or status menu is open
+- **THEN** the existing menu hierarchy remains intact until every open menu closes
+- **AND** the latest status-item visibility is then rendered
+
+### Requirement: Menu section order
+When connected, the top-level menu SHALL order **Show Metrics**, one separator, **Engines** and **Aliases**, one separator, **Settings…** and **About…**, one separator, the daemon lifecycle and status rows, one separator, then **Quit Spinloop Desktop**. When disconnected, **Engines** and **Aliases** are omitted without leaving adjacent separators. The optional running-engine count remains above **Show Metrics**.
+
+#### Scenario: Connected menu order
+- **WHEN** the daemon is connected with no running engines and the app-owned daemon is running
+- **THEN** the top-level order is **Show Metrics**, separator, **Engines (0 running)**, **Aliases**, separator, **Settings…**, **About…**, separator, **Stop Spinloop**, separator, **Quit Spinloop Desktop**
+
+#### Scenario: Disconnected menu order
+- **WHEN** the daemon is disconnected and a daemon error and connection-status row are visible
+- **THEN** the top-level order is **Show Metrics**, separator, **Settings…**, **About…**, separator, **Start Spinloop**, the daemon error, **Not connected to a daemon**, separator, **Quit Spinloop Desktop**
+- **AND** no separator appears between **Start Spinloop** and the daemon status rows
+
+### Requirement: Menu separators are not duplicated
+One separator SHALL immediately follow **Show Metrics**. The application SHALL NOT emit adjacent separator items in the top-level menu or any submenu.
+
+#### Scenario: Running-engine status is present
+- **WHEN** the running-engine count item is shown above **Show Metrics**
+- **THEN** the item immediately after **Show Metrics** is still one separator
+
+#### Scenario: Engine section already ends with a separator
+- **WHEN** an engine section has appended its separator and **Stop All Engines…** is added
+- **THEN** only one separator appears before **Stop All Engines…**
+
+#### Scenario: Optional daemon rows or sections are absent
+- **WHEN** optional lifecycle rows are absent or the disconnected menu omits **Engines** and **Aliases**
+- **THEN** separator insertion does not produce adjacent separators
