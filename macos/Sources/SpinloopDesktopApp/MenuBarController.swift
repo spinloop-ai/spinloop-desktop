@@ -1,7 +1,9 @@
 import AppKit
 import SpinloopDesktopCore
 
-private struct EngineMenuSnapshot: Equatable {
+/// The computed presentation of one engine instance, shared by the **Engines**
+/// submenu sections and the metrics window so both show the same values.
+struct EngineMenuSnapshot: Equatable {
     let instanceID: String?
     let heading: String
     let identity: String
@@ -108,6 +110,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     public private(set) var logWindowController: LogWindowController?
     public private(set) var settingsWindowController: SettingsWindowController?
     public private(set) var aboutWindowController: AboutWindowController?
+    public private(set) var metricsWindowController: MetricsWindowController?
     public private(set) var connection: ResolvedDaemonConnection?
     public private(set) var isDaemonConnected = false
     public private(set) var daemonVersion: String?
@@ -316,6 +319,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         } else {
             self.aboutWindowController?.updateClient(configurationError == nil ? resolvedClient : nil)
         }
+        self.metricsWindowController = MetricsWindowController(
+            windowPresentation: self.windowPresentation,
+            showLogs: { [weak self] id in _ = self?.showLogs(id) }
+        )
         menu.title = "Spinloop"
         menu.delegate = self
     }
@@ -548,6 +555,29 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         return logWindowController?.show(instanceId: instanceId) ?? Task {}
     }
 
+    /// Opens the metrics window and renders the current snapshot: the machine
+    /// charts and one section per running engine. Makes no daemon request.
+    public func showMetrics() {
+        metricsWindowController?.show(snapshot: makeMetricsWindowSnapshot())
+    }
+
+    /// Builds the metrics window snapshot from the current instances and
+    /// metrics, using the same computed values as the **Engines** submenu.
+    /// Stopped and crashed engines are excluded; the submenu still shows them.
+    private func makeMetricsWindowSnapshot() -> MetricsWindowSnapshot {
+        let machineCharts = isDaemonConnected
+            ? MetricChartPresentation.machineRows(instances.map { $0.instanceId.flatMap { metrics[$0] } })
+            : []
+        let engines = isDaemonConnected
+            ? instances.filter { $0.state.isRunning }.map { engineSnapshot(for: $0) }
+            : []
+        return MetricsWindowSnapshot(
+            isDaemonConnected: isDaemonConnected,
+            machineCharts: machineCharts,
+            engines: engines
+        )
+    }
+
     /// Opens a terminal running `harness add` for the engine's reported
     /// endpoint, followed by `harness open`. Revalidates at click time: a
     /// stale menu entry for an engine that has since stopped launches
@@ -675,6 +705,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func requestMenuUpdate() {
         let snapshot = makeMenuSnapshot()
+        syncMetricsWindow(to: snapshot)
         if let rendered = renderedMenuSnapshot,
            snapshot.hasSamePresentation(as: rendered) {
             renderedMenuSnapshot = snapshot
@@ -697,6 +728,15 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         renderedMenuSnapshot = snapshot
         pendingMenuSnapshot = nil
         deliverPendingAccessibilityAnnouncement()
+    }
+
+    /// Pushes the latest metrics snapshot to the open metrics window. The
+    /// window is not a menu, so it updates on every menu update whatever the
+    /// open-menu state is. A disconnected snapshot reports no engines, so the
+    /// window moves to its not-connected state.
+    private func syncMetricsWindow(to snapshot: MenuSnapshot) {
+        guard let metricsWindow = metricsWindowController, metricsWindow.window != nil else { return }
+        metricsWindow.update(snapshot: makeMetricsWindowSnapshot())
     }
 
     private func canUpdateLiveEnginePresentation(from rendered: MenuSnapshot, to snapshot: MenuSnapshot) -> Bool {
@@ -871,6 +911,26 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         )
     }
 
+    /// Computes one engine instance's presentation. The menu snapshot and the
+    /// engine details window both render from this, so the two surfaces show
+    /// the same values.
+    private func engineSnapshot(for instance: EngineInstance) -> EngineMenuSnapshot {
+        let instanceMetrics = instance.instanceId.flatMap { metrics[$0] }
+        let actionID = instance.instanceId.flatMap { id in
+            id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : id
+        }
+        return EngineMenuSnapshot(
+            instanceID: instance.instanceId,
+            heading: "\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))",
+            identity: MenuPresentation.identity(instance, instanceMetrics),
+            uptime: MenuPresentation.uptime(instance, instanceMetrics),
+            charts: MetricChartPresentation.engineRows(instanceMetrics),
+            metricLines: MenuPresentation.metricsLines(instanceMetrics),
+            actionID: actionID,
+            harnessLaunchable: HarnessLaunch.make(instance: instance, metrics: instanceMetrics) != nil
+        )
+    }
+
     private func makeMenuSnapshot() -> MenuSnapshot {
         let processState = daemonProcessController.state
         let lifecycle: LifecycleMenuSnapshot
@@ -913,22 +973,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             lifecycleMessage = "Daemon: \(stateTitle)"
         }
 
-        let engineSnapshots = instances.map { instance -> EngineMenuSnapshot in
-            let instanceMetrics = instance.instanceId.flatMap { metrics[$0] }
-            let actionID = instance.instanceId.flatMap { id in
-                id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : id
-            }
-            return EngineMenuSnapshot(
-                instanceID: instance.instanceId,
-                heading: "\(instance.instanceId ?? MenuPresentation.unavailable) — \(MenuPresentation.state(instance))",
-                identity: MenuPresentation.identity(instance, instanceMetrics),
-                uptime: MenuPresentation.uptime(instance, instanceMetrics),
-                charts: MetricChartPresentation.engineRows(instanceMetrics),
-                metricLines: MenuPresentation.metricsLines(instanceMetrics),
-                actionID: actionID,
-                harnessLaunchable: HarnessLaunch.make(instance: instance, metrics: instanceMetrics) != nil
-            )
-        }
+        let engineSnapshots = instances.map { engineSnapshot(for: $0) }
 
         let machineCharts = isDaemonConnected
             ? MetricChartPresentation.machineRows(instances.map { $0.instanceId.flatMap { metrics[$0] } })
@@ -951,6 +996,11 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func rebuildMenu(_ snapshot: MenuSnapshot) {
         menu.removeAllItems()
+        let showMetrics = NSMenuItem(title: "Show Metrics", action: #selector(showMetricsItem(_:)), keyEquivalent: "")
+        showMetrics.target = self
+        showMetrics.isEnabled = true
+        menu.addItem(showMetrics)
+        menu.addItem(NSMenuItem.separator())
         if snapshot.lifecycle.startVisible {
             let startDaemon = NSMenuItem(title: "Start Spinloop", action: #selector(startSpinloopItem), keyEquivalent: "")
             startDaemon.target = self
@@ -1176,6 +1226,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func viewLogsItem(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         _ = showLogs(id)
+    }
+
+    @objc private func showMetricsItem(_ sender: NSMenuItem) {
+        showMetrics()
     }
 
     @objc private func launchHarnessItem(_ sender: NSMenuItem) {

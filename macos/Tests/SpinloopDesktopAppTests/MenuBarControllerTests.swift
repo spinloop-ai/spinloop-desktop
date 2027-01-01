@@ -881,6 +881,196 @@ struct MenuBarControllerTests {
         #expect(client.logRequests == ["engine-1"])
     }
 
+    @Test func testShowMetricsIsFirstWithSeparatorBeforeDaemonItems() async throws {
+        let lifecycle = FakeDaemonProcessController()
+        lifecycle.state = .running
+        let (controller, _, _) = makeController(
+            connection: harnessConnection(),
+            daemonProcessController: lifecycle
+        )
+        await controller.refresh().value
+
+        let items = controller.menu.items
+        #expect(items.count >= 5)
+        #expect(items[0].title == "Show Metrics")
+        #expect(items[0].isEnabled == true)
+        #expect(items[1].isSeparatorItem)
+        #expect(items[2].title == "Stop Spinloop")
+        #expect(items[3].title == "Daemon: running")
+        #expect(items[4].isSeparatorItem)
+
+        let titles = items.map(\.title)
+        #expect(titles.filter { $0 == "Show Metrics" }.count == 1)
+        let aliasesIndex = try #require(titles.firstIndex(of: "Aliases"))
+        let settingsIndex = try #require(titles.firstIndex(of: "Settings…"))
+        #expect(aliasesIndex + 1 == settingsIndex)
+    }
+
+    @Test func testShowMetricsIsFirstWithSeparatorWhenDisconnected() async throws {
+        let client = FakeDaemonClient()
+        client.pingError = DaemonClientError.transportFailure
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        let items = controller.menu.items
+        #expect(items.count >= 3)
+        #expect(items[0].title == "Show Metrics")
+        #expect(items[0].isEnabled == true)
+        #expect(items[1].isSeparatorItem)
+        #expect(items[2].title == "Start Spinloop")
+        #expect(items.map(\.title).filter { $0 == "Show Metrics" }.count == 1)
+    }
+
+    @Test func testEngineSectionsOfferNoDetailsItem() async {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "running", state: .running),
+            EngineInstance(instanceId: "stopped", state: .stopped),
+            EngineInstance(instanceId: "crashed", state: .crashed)
+        ]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+
+        #expect(!allMenuItems(controller.menu).contains { $0.title == "Details…" })
+    }
+
+    @Test func testShowMetricsOpensWindowWithMachineAndEngineSections() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "engine-1", state: .running, runner: "llamacpp", model: "qwen3", uptimeSeconds: 123)
+        ]
+        client.metricsResponse = EngineMetrics(
+            runner: "llamacpp",
+            modelId: "qwen3",
+            tokens: TokenStats(running: 2),
+            cpu: CpuStat(utilization: 28),
+            memory: MemoryStat(total: 100, used: 51),
+            speed: 12.5,
+            promptProgress: 40,
+            promptEtaSeconds: 60
+        )
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        let item = try #require(controller.menu.items.first { $0.title == "Show Metrics" })
+        let action = try #require(item.action)
+
+        NSApplication.shared.sendAction(action, to: item.target, from: item)
+
+        let metrics = try #require(controller.metricsWindowController)
+        #expect(metrics.window?.title == "Metrics")
+        let machine = try #require(metrics.sections.first { $0.kind == .machine })
+        #expect(machine.chartViews.map(\.row.label) == ["CPU", "Memory"])
+        let engine = try #require(metrics.sections.first { $0.kind == .engine })
+        #expect(engine.heading.stringValue == "engine-1 — running")
+        #expect(engine.identity?.stringValue == "Identity: qwen3 · llamacpp")
+        #expect(engine.uptime?.stringValue == "Uptime: 2m 03s")
+        #expect(engine.chartViews.map(\.row.label) == ["Speed", "Prompt"])
+        #expect(engine.metricLineLabels.map(\.stringValue) == ["ETA: 1m 00s", "Requests in flight: 2"])
+        #expect(engine.logsButton?.isEnabled == true)
+    }
+
+    @Test func testMetricsWindowUpdatesFromLaterPolls() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "engine-1", state: .running)]
+        client.metricsResponse = EngineMetrics(speed: 10, promptEtaSeconds: 60)
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        controller.showMetrics()
+
+        client.metricsResponse = EngineMetrics(speed: 20, promptEtaSeconds: 120)
+        await controller.refresh().value
+
+        let engine = try #require(controller.metricsWindowController?.sections.first { $0.kind == .engine })
+        #expect(engine.chartViews.first?.row.current == 20)
+        #expect(engine.metricLineLabels.first?.stringValue == "ETA: 2m 00s")
+    }
+
+    @Test func testMetricsWindowShowsNotConnectedWhenDaemonDisconnects() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "engine-1", state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        controller.showMetrics()
+
+        client.pingError = DaemonClientError.transportFailure
+        await controller.refresh().value
+
+        let metrics = try #require(controller.metricsWindowController)
+        #expect(metrics.window?.title == "Metrics")
+        #expect(metrics.messageLabel?.isHidden == false)
+        #expect(metrics.messageLabel?.stringValue == MetricsWindowController.notConnectedMessage)
+        #expect(metrics.sections.isEmpty)
+    }
+
+    @Test func testMetricsWindowRestoresAfterReconnection() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "engine-1", state: .running)]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        controller.showMetrics()
+
+        client.pingError = DaemonClientError.transportFailure
+        await controller.refresh().value
+        client.pingError = nil
+        await controller.refresh().value
+
+        let metrics = try #require(controller.metricsWindowController)
+        #expect(metrics.messageLabel?.isHidden == true)
+        #expect(metrics.sections.first?.kind == .engine)
+        #expect(metrics.sections.first?.heading.stringValue == "engine-1 — running")
+        #expect(metrics.sections.first?.logsButton?.isEnabled == true)
+    }
+
+    @Test func testMetricsWindowFollowsRunningEngineSet() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [
+            EngineInstance(instanceId: "engine-1", state: .running),
+            EngineInstance(instanceId: "engine-2", state: .stopped)
+        ]
+        let (controller, _, _) = makeController(client: client)
+        await controller.refresh().value
+        controller.showMetrics()
+
+        #expect(controller.metricsWindowController?.sections.compactMap { section in
+            section.kind == .engine ? section.heading.stringValue : nil
+        } == ["engine-1 — running"])
+
+        client.instances[0].state = .stopped
+        await controller.refresh().value
+
+        let metrics = try #require(controller.metricsWindowController)
+        #expect(metrics.sections.allSatisfy { $0.kind != .engine })
+        #expect(metrics.messageLabel?.isHidden == false)
+        #expect(metrics.messageLabel?.stringValue == MetricsWindowController.noRunningEnginesMessage)
+
+        client.instances[0].state = .running
+        await controller.refresh().value
+
+        #expect(metrics.sections.contains { $0.kind == .engine && $0.heading.stringValue == "engine-1 — running" })
+    }
+
+    @Test func testMetricsWindowLogsButtonOpensLogsForEngine() async throws {
+        let client = FakeDaemonClient()
+        client.instances = [EngineInstance(instanceId: "engine-1", state: .running)]
+        client.logResponse = LogsResponse(content: "crash-output", nextOffset: 12, size: 12)
+        let logController = LogWindowController(client: client, openWindow: { _ in })
+        let (controller, _, _) = makeController(client: client, logWindowController: logController)
+        await controller.refresh().value
+        controller.showMetrics()
+
+        let button = try #require(controller.metricsWindowController?.sections.compactMap(\.logsButton).first)
+        let action = try #require(button.action)
+        NSApplication.shared.sendAction(action, to: button.target, from: button)
+        for _ in 0..<20 {
+            if logController.logText == "crash-output" { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(logController.currentInstanceID == "engine-1")
+        #expect(logController.logText == "crash-output")
+        #expect(client.logRequests == ["engine-1"])
+    }
+
     @Test func testMissingInstanceIDDoesNotEnableStop() async {
         let client = FakeDaemonClient()
         client.instances = [EngineInstance(instanceId: nil, state: .running)]
