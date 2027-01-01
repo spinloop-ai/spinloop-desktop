@@ -249,7 +249,7 @@ public final class MetricsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func rebuild(to snapshot: MetricsWindowSnapshot, engines: [EngineMenuSnapshot]) {
-        guard let contentStack else { return }
+        guard contentStack != nil else { return }
         for section in sections { section.container.removeFromSuperview() }
         for divider in sectionDividers { divider.removeFromSuperview() }
         sections = []
