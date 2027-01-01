@@ -5,6 +5,7 @@
 - [x] 1.1 Add `MetricsWindowController` owning one reusable window titled `Metrics`, presenting the machine chart section, one section per running engine with its heading, Identity and Uptime rows, chart views, supplementary metric lines, and a **View Logs…** button, inside a scrollable content stack with the shared window layout helpers; verify window tests cover title, content, per-engine log buttons, and reuse
 - [x] 1.2 Render the window from the same computed values as the submenu — machine chart rows and per-engine `EngineMenuSnapshot`s for running engines only — updating values in place and rebuilding a section only when its shape changes; verify tests cover in-place updates, shape changes, and the running-engine set following the daemon
 - [x] 1.3 Show the no-data states — "Not connected to a daemon." when disconnected, "No running engines." when connected with only stopped or crashed engines — and restore the sections when data returns; verify tests cover both directions
+- [x] 1.4 Apply the macOS HIG layout review: top/leading alignment, system typography and colors, wrapping metadata, header-aligned native buttons, and section separators; verify minimum, default, large, and repeated resize layouts keep row heights stable, preserve the requested window size, and scroll overflow
 
 ## 2. Menu integration
 

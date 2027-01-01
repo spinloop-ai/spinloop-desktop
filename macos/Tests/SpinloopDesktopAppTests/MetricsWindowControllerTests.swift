@@ -105,6 +105,7 @@ struct MetricsWindowControllerTests {
         #expect(engine.metricLineLabels.map(\.stringValue) == ["ETA: 1m 00s"])
         #expect(engine.logsButton?.isEnabled == true)
         #expect(engine.logsButton?.identifier?.rawValue == "engine-1")
+        #expect(engine.logsButton?.accessibilityLabel() == "View Logs for engine-1")
         #expect(logsRequests.isEmpty)
     }
 
@@ -273,10 +274,110 @@ struct MetricsWindowControllerTests {
         // The content view must keep the window's width; a collapsing width
         // chain (for example a control forced to stretch against its own
         // content-hugging priority) shrinks it to the control's intrinsic size.
-        #expect(window.contentView?.bounds.width == 480)
+        let contentWidth = try #require(window.contentView?.bounds.width)
+        #expect(contentWidth == 520)
         let engine = try #require(controller.sections.first { $0.kind == .engine })
-        #expect(engine.container.bounds.width == 432)
-        #expect(engine.logsButton?.bounds.width != 432)
+        #expect(engine.container.bounds.width == contentWidth - 2 * WindowLayout.margin)
+        let button = try #require(engine.logsButton)
+        #expect(button.superview === engine.header)
+        #expect(button.bounds.width != engine.container.bounds.width)
+        #expect(abs(button.frame.maxX - engine.header.bounds.width) < 2)
+        #expect(engine.heading.frame.maxX <= button.frame.minX + 1)
+    }
+
+    @Test func testResizeKeepsSectionsTopAlignedWithoutStretchingRows() throws {
+        let controller = MetricsWindowController(
+            windowPresentation: WindowPresentation(activate: { }, orderFront: { _ in }),
+            showLogs: { _ in }
+        )
+        controller.show(snapshot: makeSnapshot())
+        let window = try #require(controller.window)
+        let scroll = try #require(window.contentView?.subviews.compactMap { $0 as? NSScrollView }.first)
+        let document = try #require(scroll.documentView as? NSStackView)
+        let firstSection = try #require(controller.sections.first)
+        let chartHeights = controller.sections.flatMap(\.chartViews).map { $0.bounds.height }
+
+        for size in [
+            NSSize(width: 420, height: 320),
+            NSSize(width: 520, height: 640),
+            NSSize(width: 760, height: 900),
+            NSSize(width: 420, height: 320),
+        ] {
+            window.setContentSize(size)
+            window.contentView?.layoutSubtreeIfNeeded()
+            controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+
+            let contentView = try #require(window.contentView)
+            #expect(abs(contentView.bounds.width - size.width) < 0.5)
+            #expect(abs(contentView.bounds.height - size.height) < 0.5)
+            let sectionFrame = firstSection.container.convert(firstSection.container.bounds, to: contentView)
+            let visualTop = contentView.bounds.height - sectionFrame.maxY
+            #expect(abs(visualTop - WindowLayout.margin) < 1)
+            #expect(abs(firstSection.container.bounds.width - (size.width - 2 * WindowLayout.margin)) < 1)
+            #expect(controller.sections.flatMap(\.chartViews).map { $0.bounds.height } == chartHeights)
+        }
+
+        // The document grows for overflow and leaves surplus height below the
+        // sections when the window is tall, rather than spreading the rows.
+        window.setContentSize(NSSize(width: 520, height: 320))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        #expect(document.bounds.height > scroll.contentSize.height)
+        window.setContentSize(NSSize(width: 520, height: 900))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        #expect(abs(document.bounds.height - scroll.contentSize.height) < 0.5)
+        #expect(document.arrangedSubviews.last?.bounds.height ?? 0 > 0)
+    }
+
+    @Test func testPollUpdatePreservesScrolledPosition() throws {
+        let controller = MetricsWindowController(
+            windowPresentation: WindowPresentation(activate: { }, orderFront: { _ in }),
+            showLogs: { _ in }
+        )
+        controller.show(snapshot: makeSnapshot(engines: (0..<5).map { index in
+            makeEngineSnapshot(instanceID: "engine-\(index)", heading: "engine-\(index) — running")
+        }))
+        let window = try #require(controller.window)
+        window.setContentSize(NSSize(width: 520, height: 320))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        let scroll = try #require(window.contentView?.subviews.compactMap { $0 as? NSScrollView }.first)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: -100))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        #expect(abs(scroll.contentView.bounds.origin.y + 100) < 0.5)
+
+        controller.update(snapshot: makeSnapshot(engines: (0..<5).map { index in
+            makeEngineSnapshot(
+                instanceID: "engine-\(index)",
+                heading: "engine-\(index) — running",
+                speed: Double(index + 20)
+            )
+        }))
+
+        #expect(abs(scroll.contentView.bounds.origin.y + 100) < 0.5)
+    }
+
+    @Test func testLongIdentityWrapsAtMinimumWidth() throws {
+        let controller = MetricsWindowController(
+            windowPresentation: WindowPresentation(activate: { }, orderFront: { _ in }),
+            showLogs: { _ in }
+        )
+        let longIdentity = "Qwen4-35B-A3B-oQ4e-mtp · Qwen4-35B-A3B-oQ4e-mtp · omlx"
+        controller.show(snapshot: makeSnapshot(
+            machineCharts: [],
+            engines: [makeEngineSnapshot(identity: longIdentity, speed: nil, prompt: nil, metricLines: [])]
+        ))
+        let window = try #require(controller.window)
+        window.setContentSize(NSSize(width: 420, height: 320))
+        window.contentView?.layoutSubtreeIfNeeded()
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+
+        let engine = try #require(controller.sections.first { $0.kind == .engine })
+        let identity = try #require(engine.identity)
+        #expect(identity.maximumNumberOfLines == 0)
+        #expect(identity.bounds.height > 16)
+        #expect(identity.bounds.width <= engine.container.bounds.width + 4)
+        #expect(window.contentView?.bounds.width == 420)
+        let scroll = try #require(window.contentView?.subviews.compactMap { $0 as? NSScrollView }.first)
+        #expect(scroll.hasHorizontalScroller == false)
     }
 
     @Test func testUpdateBeforeWindowExistsIsIgnored() {

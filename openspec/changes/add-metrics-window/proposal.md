@@ -11,7 +11,7 @@ The **Engines** submenu is transient — it closes on the next click — and the
 - Keep the open window current: every menu update pushes the latest snapshot to the window in place, without moving focus or adding new accessibility announcements.
 - When the daemon disconnects the window states that it is not connected; when no engine is running it states that; reconnection restores the sections.
 - Give each running engine's section a **View Logs…** button that opens the same native logs window as the menu's **View Logs…** action for that engine.
-- Follow macOS conventions from the Apple Human Interface Guidelines: a standard titled, closable, miniaturisable, resizable window; native rounded push buttons for the in-app log actions rather than link styling, which the HIG reserves for external destinations; and content laid out with the app's shared margins and row spacing.
+- Follow macOS conventions from the Apple Human Interface Guidelines: a standard titled, closable, miniaturisable, resizable window; important content anchored at the top/leading edge; native rounded push buttons for the in-app log actions rather than link styling, which the HIG reserves for external destinations; system typography and semantic colors; wrapping labels; and one vertical scroll view for content that exceeds the window.
 
 ## Capabilities
 
