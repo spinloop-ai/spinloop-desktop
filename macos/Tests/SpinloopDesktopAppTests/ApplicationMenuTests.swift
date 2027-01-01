@@ -41,7 +41,10 @@ struct ApplicationMenuTests {
         #expect(settings.keyEquivalent == ",")
         #expect(settings.target === controller)
         #expect(items.contains { $0.title == "About Spinloop Desktop" })
-        #expect(items.contains { $0.title == "Quit Spinloop Desktop" && $0.keyEquivalent == "q" })
+        let quit = try #require(items.first { $0.title == "Quit Spinloop Desktop" })
+        #expect(quit.keyEquivalent == "q")
+        #expect(quit.target === controller)
+        #expect(quit.action == #selector(MenuBarController.quit))
         #expect(items.contains { $0.title == "Close" && $0.keyEquivalent == "w" })
         #expect(items.contains { $0.title == "Bring All to Front" })
         for (title, key) in [("Undo", "z"), ("Redo", "Z"), ("Cut", "x"), ("Copy", "c"), ("Paste", "v"), ("Select All", "a")] {

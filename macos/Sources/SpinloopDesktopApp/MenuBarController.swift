@@ -44,6 +44,10 @@ private struct MachineMenuItemMetadata {
     let kind: Kind
 }
 
+private enum RunningEngineStatusMenuItemMetadata {
+    case status
+}
+
 private struct LifecycleMenuSnapshot: Equatable {
     let startVisible: Bool
     let stopVisible: Bool
@@ -147,6 +151,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private var lastAnnouncedMenuSnapshot: MenuSnapshot?
     private var pendingMenuSnapshot: MenuSnapshot?
     let menuOpenState = MenuOpenState()
+    var runAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
+    var terminateApplication: () -> Void = { NSApp.terminate(nil) }
     private var isMenuOpen: Bool {
         menuOpenState.isOpen
     }
@@ -155,6 +161,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         guard let connection else { return false }
         if case .http = connection.endpoint { return true }
         return false
+    }
+
+    private var runningEngineCount: Int {
+        isDaemonConnected ? instances.filter { $0.state.isRunning }.count : 0
     }
 
     public convenience init(
@@ -746,6 +756,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
               rendered.errorMessage == snapshot.errorMessage,
               rendered.lastStartedInstanceID == snapshot.lastStartedInstanceID,
               rendered.isDaemonConnected == snapshot.isDaemonConnected,
+              (rendered.runningCount > 0) == (snapshot.runningCount > 0),
               aliasMenuSignatures(rendered.aliases) == aliasMenuSignatures(snapshot.aliases),
               rendered.machineCharts.map(\.label) == snapshot.machineCharts.map(\.label),
               rendered.engines.count == snapshot.engines.count else {
@@ -778,6 +789,16 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
               presentationItems.count == expectedEngineItemCount else { return false }
 
         var updates: [() -> Void] = []
+        if snapshot.runningCount > 0 {
+            guard let statusItem = menu.items.first(where: {
+                $0.representedObject as? RunningEngineStatusMenuItemMetadata != nil
+            }) else { return false }
+            let title = runningEngineStatusTitle(for: snapshot.runningCount)
+            updates.append {
+                statusItem.title = title
+                statusItem.image?.accessibilityDescription = title
+            }
+        }
         for entry in machineItems {
             guard case .chart(let label) = entry.metadata.kind else { continue }
             guard let row = snapshot.machineCharts.first(where: { $0.label == label }),
@@ -960,17 +981,15 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         let lifecycleMessage: String?
         if usesExplicitHTTPConnection {
             lifecycleMessage = "Using configured daemon URL; local lifecycle controls are disabled"
-        } else if processState == .idle {
-            lifecycleMessage = nil
         } else {
-            let stateTitle: String
             switch processState {
-            case .idle: stateTitle = "stopped"
-            case .starting: stateTitle = "starting"
-            case .running: stateTitle = "running"
-            case .stopping: stateTitle = "stopping"
+            case .idle, .running:
+                lifecycleMessage = nil
+            case .starting:
+                lifecycleMessage = "Daemon: starting"
+            case .stopping:
+                lifecycleMessage = "Daemon: stopping"
             }
-            lifecycleMessage = "Daemon: \(stateTitle)"
         }
 
         let engineSnapshots = instances.map { engineSnapshot(for: $0) }
@@ -987,7 +1006,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             errorMessage: errorMessage,
             lastStartedInstanceID: lastStartedInstanceID,
             isDaemonConnected: isDaemonConnected,
-            runningCount: isDaemonConnected ? instances.filter { $0.state.isRunning }.count : 0,
+            runningCount: runningEngineCount,
             machineCharts: machineCharts,
             engines: isDaemonConnected ? engineSnapshots : [],
             aliases: isDaemonConnected ? aliases : []
@@ -996,40 +1015,16 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func rebuildMenu(_ snapshot: MenuSnapshot) {
         menu.removeAllItems()
+        if snapshot.runningCount > 0 {
+            menu.addItem(runningEnginesItem(runningCount: snapshot.runningCount))
+        }
         let showMetrics = NSMenuItem(title: "Show Metrics", action: #selector(showMetricsItem(_:)), keyEquivalent: "")
         showMetrics.target = self
         showMetrics.isEnabled = true
         menu.addItem(showMetrics)
-        menu.addItem(NSMenuItem.separator())
-        if snapshot.lifecycle.startVisible {
-            let startDaemon = NSMenuItem(title: "Start Spinloop", action: #selector(startSpinloopItem), keyEquivalent: "")
-            startDaemon.target = self
-            startDaemon.isEnabled = snapshot.lifecycle.startEnabled
-            menu.addItem(startDaemon)
-        }
-        if snapshot.lifecycle.stopVisible {
-            let stopDaemon = NSMenuItem(title: "Stop Spinloop", action: #selector(stopSpinloopItem), keyEquivalent: "")
-            stopDaemon.target = self
-            stopDaemon.isEnabled = snapshot.lifecycle.stopEnabled
-            menu.addItem(stopDaemon)
-        }
-        if let lifecycleMessage = snapshot.lifecycleMessage {
-            menu.addItem(disabledItem(lifecycleMessage))
-        }
-        menu.addItem(NSMenuItem.separator())
-        if stale {
-            menu.addItem(disabledItem("Stale data — last refresh failed"))
-        }
-        if let errorMessage {
-            menu.addItem(disabledItem(errorMessage))
-        }
-        if let lastStartedInstanceID {
-            menu.addItem(disabledItem("Started instance: \(lastStartedInstanceID)"))
-        }
-        if !isDaemonConnected {
-            menu.addItem(disabledItem("Not connected to a daemon"))
-        } else {
-            let runningCount = instances.filter { $0.state.isRunning }.count
+        addSeparator(to: menu)
+        if isDaemonConnected {
+            let runningCount = runningEngineCount
             let enginesItem = NSMenuItem(title: "Engines (\(runningCount) running)", action: nil, keyEquivalent: "")
             enginesItem.isEnabled = true
             let enginesMenu = NSMenu(title: "Engines")
@@ -1049,7 +1044,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                     chartItem.setAccessibilityLabel(chartView.accessibilitySummary)
                     enginesMenu.addItem(chartItem)
                 }
-                enginesMenu.addItem(NSMenuItem.separator())
+                addSeparator(to: enginesMenu)
             }
             if instances.isEmpty {
                 enginesMenu.addItem(disabledItem("No engine instances"))
@@ -1111,10 +1106,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                         logs.representedObject = id
                         enginesMenu.addItem(logs)
                     }
-                    enginesMenu.addItem(NSMenuItem.separator())
+                    addSeparator(to: enginesMenu)
                 }
             }
-            enginesMenu.addItem(NSMenuItem.separator())
+            addSeparator(to: enginesMenu)
             let stopAll = NSMenuItem(title: "Stop All Engines…", action: #selector(confirmStopAll), keyEquivalent: "")
             stopAll.target = self
             enginesMenu.addItem(stopAll)
@@ -1139,20 +1134,23 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                     }
                 }
             }
-            aliasesMenu.addItem(NSMenuItem.separator())
+            addSeparator(to: aliasesMenu)
             let reload = NSMenuItem(title: "Reload Aliases", action: #selector(reloadAliasesItem), keyEquivalent: "")
             reload.target = self
             aliasesMenu.addItem(reload)
             aliasesItem.submenu = aliasesMenu
             menu.addItem(aliasesItem)
         }
+        addSeparator(to: menu)
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
         let about = NSMenuItem(title: "About…", action: #selector(showAboutItem), keyEquivalent: "")
         about.target = self
         menu.addItem(about)
-        menu.addItem(NSMenuItem.separator())
+        addSeparator(to: menu)
+        addLifecycleAndStatusItems(to: menu, snapshot: snapshot)
+        addSeparator(to: menu)
         let quit = NSMenuItem(title: "Quit Spinloop Desktop", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
@@ -1176,9 +1174,63 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menuOpenState.close(menu)
     }
 
+    private func addLifecycleAndStatusItems(to menu: NSMenu, snapshot: MenuSnapshot) {
+        if snapshot.lifecycle.startVisible {
+            let startDaemon = NSMenuItem(title: "Start Spinloop", action: #selector(startSpinloopItem), keyEquivalent: "")
+            startDaemon.target = self
+            startDaemon.isEnabled = snapshot.lifecycle.startEnabled
+            menu.addItem(startDaemon)
+        }
+        if snapshot.lifecycle.stopVisible {
+            let stopDaemon = NSMenuItem(title: "Stop Spinloop", action: #selector(stopSpinloopItem), keyEquivalent: "")
+            stopDaemon.target = self
+            stopDaemon.isEnabled = snapshot.lifecycle.stopEnabled
+            menu.addItem(stopDaemon)
+        }
+        if let lifecycleMessage = snapshot.lifecycleMessage {
+            menu.addItem(disabledItem(lifecycleMessage))
+        }
+        if stale {
+            menu.addItem(disabledItem("Stale data — last refresh failed"))
+        }
+        if let errorMessage {
+            menu.addItem(disabledItem(errorMessage))
+        }
+        if let lastStartedInstanceID {
+            menu.addItem(disabledItem("Started instance: \(lastStartedInstanceID)"))
+        }
+        if !isDaemonConnected {
+            menu.addItem(disabledItem("Not connected to a daemon"))
+        }
+    }
+
+    private func addSeparator(to menu: NSMenu) {
+        guard let lastItem = menu.items.last, !lastItem.isSeparatorItem else { return }
+        menu.addItem(NSMenuItem.separator())
+    }
+
     private func disabledItem(_ title: String) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.isEnabled = false
+        return item
+    }
+
+    private func runningEngineStatusTitle(for runningCount: Int) -> String {
+        runningCount == 1 ? "1 engine running" : "\(runningCount) engines running"
+    }
+
+    private func runningEnginesItem(runningCount: Int) -> NSMenuItem {
+        let title = runningEngineStatusTitle(for: runningCount)
+        let item = disabledItem(title)
+        item.representedObject = RunningEngineStatusMenuItemMetadata.status
+        let configuration = NSImage.SymbolConfiguration(paletteColors: [.systemGreen])
+        item.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: title)?
+            .withSymbolConfiguration(configuration)
+        item.image?.size = NSSize(width: 12, height: 12)
+        item.image?.isTemplate = false
+        if #available(macOS 27.0, *) {
+            item.preferredImageVisibility = .visible
+        }
         return item
     }
 
@@ -1209,7 +1261,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Stop Spinloop")
         alert.alertStyle = .warning
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        guard runAlert(alert) == .alertSecondButtonReturn else { return }
         _ = stopSpinloop(confirmed: true)
     }
 
@@ -1269,7 +1321,19 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc func quit() {
-        NSApp.terminate(nil)
+        let runningCount = runningEngineCount
+        if runningCount > 0 {
+            let alert = NSAlert()
+            alert.messageText = "Quit Spinloop Desktop?"
+            alert.informativeText = runningCount == 1
+                ? "1 engine is running. Quit anyway?"
+                : "\(runningCount) engines are running. Quit anyway?"
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Quit Spinloop Desktop")
+            alert.alertStyle = .warning
+            guard runAlert(alert) == .alertSecondButtonReturn else { return }
+        }
+        terminateApplication()
     }
 }
 
