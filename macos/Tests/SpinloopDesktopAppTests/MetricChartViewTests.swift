@@ -221,11 +221,120 @@ struct MetricChartViewTests {
         let scaleX = bitmap.pixelsWide / Int(view.bounds.width)
         let scaleY = bitmap.pixelsHigh / Int(view.bounds.height)
         let gauge = try #require(bitmap.colorAt(x: 20 * scaleX, y: 26 * scaleY))
-        let yellowPoint = try #require(bitmap.colorAt(x: 180 * scaleX, y: 37 * scaleY))
+        // With the fixed-interval layout the three samples sit near the right
+        // edge: step = 344/59, so the 85% sample lands at 352 - step ≈ 346.
+        let yellowPoint = try #require(bitmap.colorAt(x: 346 * scaleX, y: 37 * scaleY))
         let redPoint = try #require(bitmap.colorAt(x: 352 * scaleX, y: 36 * scaleY))
         #expect(isRed(gauge))
         #expect(isYellow(yellowPoint))
         #expect(isRed(redPoint))
+    }
+
+    @Test func testSparklinePointsUseFixedIntervalAnchoredAtTheRightEdge() throws {
+        let row = MetricChartRow(
+            label: "CPU",
+            current: nil,
+            currentText: nil,
+            samples: [10, 50, 90],
+            maximum: 100,
+            unit: .percent
+        )
+        let rect = NSRect(x: 8, y: 7, width: 344, height: 12)
+
+        let points = MetricChartView.sparklinePoints(for: row, in: rect)
+        let step = rect.width / CGFloat(MetricChartView.sparklineMaxSamples - 1)
+        let first = try #require(points.first)
+        let last = try #require(points.last)
+
+        #expect(points.map { $0.value } == [10, 50, 90])
+        #expect(last.position.x == rect.maxX)
+        // The line is not stretched: with three samples it stays near the
+        // right edge instead of starting at the left edge.
+        #expect(first.position.x > rect.minX)
+        #expect(abs(first.position.x - (rect.maxX - 2 * step)) < 0.001)
+        let intervals = zip(points.dropFirst(), points).map { $0.0.position.x - $0.1.position.x }
+        #expect(intervals.allSatisfy { abs($0 - step) < 0.001 })
+    }
+
+    @Test func testSparklinePointsFillTheWidthAtCapacity() throws {
+        let row = MetricChartRow(
+            label: "CPU",
+            current: nil,
+            currentText: nil,
+            samples: Array(repeating: 50.0, count: MetricChartView.sparklineMaxSamples),
+            maximum: 100,
+            unit: .percent
+        )
+        let rect = NSRect(x: 8, y: 7, width: 344, height: 12)
+
+        let points = MetricChartView.sparklinePoints(for: row, in: rect)
+        let first = try #require(points.first)
+        let last = try #require(points.last)
+
+        #expect(points.count == MetricChartView.sparklineMaxSamples)
+        #expect(abs(first.position.x - rect.minX) < 0.001)
+        #expect(abs(last.position.x - rect.maxX) < 0.001)
+    }
+
+    @Test func testSparklinePointsKeepOnlyTheLatestSamplesBeyondCapacity() throws {
+        let row = MetricChartRow(
+            label: "CPU",
+            current: nil,
+            currentText: nil,
+            samples: (0..<70).map { Double($0) },
+            maximum: 100,
+            unit: .percent
+        )
+        let rect = NSRect(x: 8, y: 7, width: 344, height: 12)
+
+        let points = MetricChartView.sparklinePoints(for: row, in: rect)
+        let first = try #require(points.first)
+
+        #expect(points.count == MetricChartView.sparklineMaxSamples)
+        #expect(points.map { $0.value } == (10..<70).map(Double.init))
+        #expect(abs(first.position.x - rect.minX) < 0.001)
+    }
+
+    @Test func testSparklineGapsKeepTheirIntervalPositions() throws {
+        let row = MetricChartRow(
+            label: "CPU",
+            current: nil,
+            currentText: nil,
+            samples: [10, nil, 30],
+            maximum: 100,
+            unit: .percent
+        )
+        let rect = NSRect(x: 8, y: 7, width: 344, height: 12)
+
+        let points = MetricChartView.sparklinePoints(for: row, in: rect)
+        let step = rect.width / CGFloat(MetricChartView.sparklineMaxSamples - 1)
+        let first = try #require(points.first)
+        let last = try #require(points.last)
+
+        // The missing sample keeps its slot, so the drawn samples are two
+        // intervals apart rather than closing the gap.
+        #expect(points.map { $0.index } == [0, 2])
+        #expect(last.position.x == rect.maxX)
+        #expect(abs(first.position.x - (rect.maxX - 2 * step)) < 0.001)
+    }
+
+    @Test func testSparklineSingleSampleSitsAtTheRightEdge() throws {
+        let row = MetricChartRow(
+            label: "CPU",
+            current: nil,
+            currentText: nil,
+            samples: [50],
+            maximum: 100,
+            unit: .percent
+        )
+        let rect = NSRect(x: 8, y: 7, width: 344, height: 12)
+
+        let points = MetricChartView.sparklinePoints(for: row, in: rect)
+        let point = try #require(points.first)
+
+        #expect(points.count == 1)
+        #expect(point.position.x == rect.maxX)
+        #expect(point.value == 50)
     }
 
     private func isRed(_ color: NSColor) -> Bool {
