@@ -149,21 +149,39 @@ public final class MetricChartView: NSView, NSSecureCoding {
         drawSparkline(in: NSRect(x: 8, y: 7, width: max(0, bounds.width - 16), height: 12))
     }
 
-    private func drawSparkline(in rect: NSRect) {
-        let values = row.samples
-        guard !values.isEmpty, rect.width > 0, rect.height > 0 else { return }
-        let points = values.enumerated().compactMap { index, value -> (index: Int, position: NSPoint, value: Double)? in
+    /// Number of samples spanning the full sparkline width at the fixed
+    /// interval. Histories longer than this draw their most recent samples;
+    /// older samples drop off the left edge.
+    static let sparklineMaxSamples = 60
+
+    /// Positions for the samples drawn in `rect`: consecutive samples sit at
+    /// a fixed interval of `rect.width / (sparklineMaxSamples - 1)` with the
+    /// newest sample at the right edge. Only the most recent
+    /// `sparklineMaxSamples` samples are placed, so short histories occupy a
+    /// proportionally smaller right-anchored part of the width and longer
+    /// histories keep their newest window. `index` is the offset within the
+    /// drawn samples; adjacent indices connect, so gaps break the line.
+    static func sparklinePoints(
+        for row: MetricChartRow,
+        in rect: NSRect
+    ) -> [(index: Int, position: NSPoint, value: Double)] {
+        guard rect.width > 0, rect.height > 0 else { return [] }
+        let visible = row.samples.suffix(sparklineMaxSamples)
+        let step = rect.width / CGFloat(sparklineMaxSamples - 1)
+        return visible.enumerated().compactMap { offset, value -> (index: Int, position: NSPoint, value: Double)? in
             guard let value, row.maximum > 0, value.isFinite else { return nil }
             let fraction = min(1, max(0, value / row.maximum))
-            let x = values.count == 1
-                ? rect.midX
-                : rect.minX + rect.width * CGFloat(index) / CGFloat(values.count - 1)
+            let x = rect.maxX - step * CGFloat(visible.count - 1 - offset)
             return (
-                index,
+                offset,
                 NSPoint(x: x, y: rect.minY + rect.height * CGFloat(fraction)),
                 value
             )
         }
+    }
+
+    private func drawSparkline(in rect: NSRect) {
+        let points = Self.sparklinePoints(for: row, in: rect)
         guard !points.isEmpty else { return }
 
         if points.count > 1 {
